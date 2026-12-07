@@ -1,0 +1,3 @@
+Active default network: 101
+NetworkAgentInfo{network{101} lp{{InterfaceName: rmnet_data0}} nc{[ Capabilities: INTERNET&NOT_VPN ]}}
+NetworkAgentInfo{network{102} lp{{InterfaceName: tun0}} nc{[ Transports: VPN ]}}

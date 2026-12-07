@@ -1,0 +1,37 @@
+# Build output and all intermediate artifacts. The APK is distributed as a
+# GitHub Release asset, never as a source file.
+build/
+*.apk
+*.apks
+*.unsigned.apk
+
+# Local signing material must never be published.
+*.keystore
+*.jks
+signing.properties
+proxytether*.keystore*
+
+# Compiler and tool output.
+*.class
+*.dex
+*.jar
+obj/
+bin/
+
+# Third-party binaries studied locally; not redistributed here.
+upstream/
+stub/
+diag-app/
+
+# Editor and OS noise.
+.vs/
+.idea/
+*.user
+Thumbs.db
+desktop.ini
+/libs/
+*.aar
+*.p12
+*.pfx
+*.pem
+*.key

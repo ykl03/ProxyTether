@@ -1,0 +1,2 @@
+default via 192.0.2.1 dev rmnet_data0 table rmnet_data0 proto static
+198.51.100.0/24 dev tun0 table tun0 proto static scope link
