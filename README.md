@@ -4,6 +4,8 @@
 
 一个 LSPosed 模块：在系统「设置 → 个人热点」里加入原生样式的 **共享代理网络** 开关，并在通知栏控制中心提供 **个人热点** 磁贴。
 
+> **主分支状态**：`main` 已包含 v1.0.0 之后的未发布改动——磁贴改用厂商原生缩放、三态统一 22 dp、点击过期保护（8 秒）、主页状态自动刷新，以及**可选**的 SystemUI 作用域。下载请以 [Releases](https://github.com/ykl03/ProxyTether/releases/latest) 的 APK 为准；源码与该 APK 不一致时，以上述发布页为准。
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ## 界面预览
@@ -65,7 +67,7 @@ Android 系统本身不会把这类网络转给热点客户端，普通热点走
    Get-FileHash .\ProxyTether-v1.0.0.apk -Algorithm SHA256
    ```
 
-2. 安装后，在 **LSPosed 中启用模块**，作用域**只勾选「设置」**（`com.android.settings`）。
+2. 安装后，在 **LSPosed 中启用模块**，作用域**至少勾选「设置」**（`com.android.settings`）。另有一个**可选**的「系统界面」（`com.android.systemui`）作用域：勾选并在重新加载系统界面后，即使应用被系统冻结，磁贴也能在关闭后 1.5 秒回到「个人热点」。不勾选不影响开关与转发，只在极少数冻结场景下标签可能停在「热点已关闭」。
 3. 打开 ProxyTether，点「申请 Root 授权」并允许；状态栏中的 Root 授权应显示「已授权」。
 4. **先连接一个代理网络**（使用系统隧道模式）。
 5. 打开 **设置 → 个人热点 → 共享代理网络**，等待状态稳定（不是看瞬间勾选）。
@@ -125,3 +127,5 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -OutName ProxyTether-local.
 ## 许可
 
 [MIT](LICENSE) —— 最宽松的许可之一：可自由使用、修改、商用、再分发，须保留版权声明与许可声明。项目维护者：[ykl03](https://github.com/ykl03)。
+
+> 注意：`app/src/main/res/drawable-xxxhdpi/` 下的两张 PNG（`launcher_proxy_mask.png`、`tile_inactive_link_mask.png`）是当前用于验证的临时图标素材，其授权尚未确认。正式分发或商用前请替换为自制素材，或补齐来源许可。
