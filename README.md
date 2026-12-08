@@ -4,7 +4,7 @@
 
 一个 LSPosed 模块：在系统「设置 → 个人热点」里加入原生样式的 **共享代理网络** 开关，并在通知栏控制中心提供 **个人热点** 磁贴。
 
-> **当前发布**：`v1.0.1`（versionCode 2）对应 `main` 上的 `f15e320`，包含磁贴厂商原生缩放、三态统一 22 dp、点击过期保护（8 秒）、主页状态自动刷新，以及**可选**的 SystemUI 作用域。更早的 `v1.0.0` 仍可下载，但不含这些改动。
+> **当前发布**：`v1.0.2`（versionCode 2）对应仓库最新主分支，包含 SystemUI 完成态图标原生缩放、开关状态收敛、设置页关闭同步和超时点击保护。`v1.0.1`、`v1.0.0` 仍可在历史 Releases 下载，但不含这些修复。SystemUI 作用域为可选；仅「设置」作用域仍可正常开关与转发。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -53,18 +53,18 @@ Android 系统本身不会把这类网络转给热点客户端，普通热点走
 
 ## 快速开始（普通用户，无需构建）
 
-1. 从 [GitHub Releases v1.0.1](https://github.com/ykl03/ProxyTether/releases/tag/v1.0.1) 下载已签名的 APK。版本和文件 SHA-256 以对应发布页为准。
+1. 从 [GitHub Releases v1.0.2](https://github.com/ykl03/ProxyTether/releases/tag/v1.0.2) 下载已签名的 APK。版本和文件 SHA-256 以对应发布页为准。
 
    校验（可选）：
 
    | 项目 | 值 |
    |---|---|
-   | SHA-256 | `E79337FB50D55A7926194A1891F18E689D9633920CAB2EAB3BA4CFEE99875DB9` |
+   | SHA-256 | `【发布构建后填写】` |
    | 签名证书 SHA-256 | `015c5669a26eb45719a8147b575a111b1499e37ecc5857ac7862c0679f5294c1` |
-   | 包名 / 版本 | `com.proxyTether` / `1.0.1`（versionCode 2） |
+   | 包名 / 版本 | `com.proxyTether` / `1.0.2`（versionCode 2） |
 
    ```powershell
-   Get-FileHash .\ProxyTether-v1.0.1.apk -Algorithm SHA256
+   Get-FileHash .\ProxyTether-v1.0.2.apk -Algorithm SHA256
    ```
 
 2. 安装后，在 **LSPosed 中启用模块**，作用域**至少勾选「设置」**（`com.android.settings`）。另有一个**可选**的「系统界面」（`com.android.systemui`）作用域：勾选并在重新加载系统界面后，即使应用被系统冻结，磁贴也能在关闭后 1.5 秒回到「个人热点」。不勾选不影响开关与转发，只在极少数冻结场景下标签可能停在「热点已关闭」。

@@ -42,7 +42,7 @@ public final class TileRootSubmissionTest {
         expect(!tracked.contains("cmd notification"));
         expect(tracked.contains("-p com.android.systemui"));
         expect(notice > tracked.indexOf("mv -f \"$3\" \"$4\""));
-        expect(notice < tracked.indexOf("exec 8>&-"));
+        expect(notice < tracked.indexOf("exec 8>&-\nelif"));
         expect(tracked.contains("\"$code\" = 0 ] && grep -Fxq VPTOK"));
         expect(!RootScript.submitTracked(path, result, "echo VPTOK", false, id).contains("SYSTEMUI_TILE_RESULT"));
         String timed = RootScript.submitTracked(path, result, "echo VPTOK", true, id, 1_234_567_890L);
