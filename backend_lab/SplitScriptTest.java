@@ -29,6 +29,10 @@ public final class SplitScriptTest {
         ok(arm.contains("split_filter \"$VPN\" $VPN_SCOPE"), "vpn prefixes are matched against the vpn interface");
         ok(arm.contains("split_filter \"$UP\" $DIRECT_SCOPE"), "complement prefixes are matched against the uplink");
         ok(arm.contains("-o \"$split_if\"") && arm.contains("-i \"$split_if\""), "both directions constrain the interface");
+        ok(arm.contains("fw_stage iptables-restore iptables filter allow_v4")
+                && arm.contains("\"$fw_restore\" --noflush -w 2"), "split ACL batch preserves Android tables");
+        ok(arm.contains("if ! command -v \"$fw_restore\"") && arm.contains("fw_mode=single"),
+                "missing restore falls back to individual appends");
         ok(arm.contains("NAT_COUNT=4"), "complement traffic gets its own masquerade");
         ok(arm.contains("-I POSTROUTING 1"), "the direct masquerade is scoped by outgoing interface");
         ok(arm.contains("dumpsys connectivity 2>/dev/null | sed"), "uplink check pipes the dump instead of storing it");
@@ -38,7 +42,7 @@ public final class SplitScriptTest {
         ok(arm.indexOf("check_up || die") < arm.indexOf("STEP start-hotspot"), "uplink is checked before disturbing the hotspot");
         ok(arm.lastIndexOf("check_up") > arm.indexOf("STEP verify"), "and re-checked before the gate opens");
         ok(arm.indexOf("STEP open-gate") > arm.indexOf("STEP verify"), "open-gate stays last");
-        ok(arm.contains("remove_split_routes"), "rollback removes only tagged routes");
+        ok(arm.contains("VPN_PREFIXES=") && arm.contains("分流路由与记录不符"), "rollback removes only tagged routes");
         // The flag must be set BEFORE the hotspot command, so a half-started hotspot is still
         // cleaned up by the rollback rather than being left as an untracked isolation AP.
         ok(arm.contains("STARTED_LOCAL"), "rollback tracks whether this transaction opened the hotspot");

@@ -2,5 +2,5 @@
 <resources>
     <string name="app_name">ProxyTether</string>
     <string name="module_description">共享代理网络与普通热点快捷开关。</string>
-    <string name="tile_label">热点共享</string>
+    <string name="tile_label">个人热点</string>
 </resources>

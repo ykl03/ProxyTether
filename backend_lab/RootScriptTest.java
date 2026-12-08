@@ -38,7 +38,11 @@ public final class RootScriptTest {
         ok(gateHookIn < ipv6Guard, "IPv4 gate is in place before IPv6 guards are added");
         ok(ipv6Guard < openGate, "IPv6 guards precede activation");
         ok(openGate <= gateReplace, "the gate is replaced only at the activation step");
-        ok(gateReplace > indexOf(arm, "verify_armed", 0), "activation follows the readback");
+        int verifyStage = indexOf(arm, "echo STEP verify", 0);
+        int verified = indexOf(arm, "verify_armed || die", verifyStage);
+        ok(gateReplace > verified && verifyStage < verified, "activation follows the executed readback");
+        ok(indexOf(arm, "verify_open || die", gateReplace) < indexOf(arm, "echo \"SNAPSHOT", gateReplace),
+                "post-activation check precedes successful snapshot");
         ok(arm.lastIndexOf("-R \"$GATE\" 1") == gateReplace, "the gate is replaced exactly once");
 
         // --- the downstream IPv6 kill switch must precede rule installation ---
@@ -61,29 +65,20 @@ public final class RootScriptTest {
 
         // --- the tag must be derived from the token, never a constant ---
         ok(arm.contains("TAG=pxt4:abcdef123456"), "tag embeds the owner token");
-        ok(retire.contains("$TAG"), "retirement scopes deletions by tag");
-        ok(!retire.contains("flush"), "retirement never flushes");
-        ok(!arm.contains("flush"), "arming never flushes");
+        ok(retire.contains("v==tag"), "retirement scopes deletions by tag");
+        ok(!retire.replace("--noflush", "").contains("flush"), "retirement never flushes");
+        ok(!arm.replace("--noflush", "").contains("flush"), "arming never flushes");
 
-        // --- retirement order: stop the AP before removing the path ---
-        ok(indexOf(retire, "stop-hotspot", 0) < indexOf(retire, "remove-hooks", 0),
-                "the hotspot is stopped before hooks are removed");
-        ok(indexOf(retire, "verify-clean", 0) > indexOf(retire, "restore-ipv6", 0),
-                "cleanliness is verified after restoration");
-        ok(retire.contains("wait_ap_gone || die"), "retirement refuses to remove rules while an AP is live");
-
-        // --- idempotent retirement, including recovery from a lost state file ---
-        ok(retire.contains("NOTHING_TO_DO"), "a session with no state file is handled");
-        // Refusing to clean a half-built session would strand it forever: the state file can be
-        // gone while tagged rules remain (a failed arm deletes it on rollback). Recovery must
-        // reconstruct what it needs from the live kernel and then remove everything.
-        ok(retire.contains("recover-without-state"), "retirement recovers without a state file");
-        ok(retire.contains("pxt4:[a-f0-9]{12}"), "the tag is recovered from live rules");
-        ok(retire.contains("RECOVER tag="), "the recovered identity is reported");
-        ok(!retire.contains("存在残留规则但缺少状态文件"),
-                "tagged rules without a state file are no longer refused");
-        ok(retire.contains("存在残留规则但无法确定归属标记"),
-                "an unidentifiable residue is still refused rather than guessed at");
+        // Missing journals cannot authorize deletion. Read back every reserved namespace.
+        ok(indexOf(retire, "cmd wifi stop-lohs", 0) < indexOf(retire, "\nremove_owned ||", 0), "stop precedes deletion");
+        ok(retire.contains("热点未关闭，暂不撤销规则"), "never strip a running isolation AP");
+        ok(retire.contains("snapshot\nread_hotspot\nif [ ! -e"), "missing journal is not proof of absence");
+        ok(retire.contains("无记录但仍有残留"), "keep unattributable residue");
+        ok(!retire.contains("recover-without-state"), "never guess from a priority, interface or first tag");
+        ok(!retire.contains(". \"$J\"") && !retire.contains("eval "), "never execute journal or kernel text");
+        ok(retire.contains("if ! clean; then\n  echo STEP cleanup-owner-residue"), "only retry when residue remains");
+        ok(retire.indexOf("cleanup-owner-residue") == retire.lastIndexOf("cleanup-owner-residue"), "one follow-up");
+        ok(retire.indexOf("clean || die '清理后") < retire.indexOf("rm -- \"$J\""), "keep journal until verified clean");
 
         // --- failure reporting is machine-readable ---
         ok(arm.contains("die()"), "a die helper exists");

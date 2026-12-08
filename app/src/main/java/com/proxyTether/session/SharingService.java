@@ -50,6 +50,15 @@ public final class SharingService extends Service {
 
     static int tilePhase() { return tilePhase; }
     static String tileMessage() { return tileMessage; }
+    private static volatile TileFeedback tileResult;
+    static TileFeedback tileResult() { return tileResult; }
+    private static volatile TileReceipt tileReceipt;
+    static TileReceipt tileReceipt() { return tileReceipt; }
+
+    static final class TileReceipt {
+        final String path, id;
+        TileReceipt(String path, String id) { this.path = path; this.id = id; }
+    }
 
     private ScheduledThreadPoolExecutor worker;
     private boolean active;
@@ -60,6 +69,7 @@ public final class SharingService extends Service {
     private volatile boolean destroying;
     private boolean tileCommand;
     private String tileError;
+    private TileFeedback tileSettled;
     private int startedId;
     private final TileBinder tileBinder = new TileBinder();
 
@@ -98,17 +108,39 @@ public final class SharingService extends Service {
     final class TileBinder extends android.os.Binder {
         void submit() {
             int priorStart = startedId;
-            worker.execute(() -> toggleFromTile(priorStart));
+            long queued = SystemClock.elapsedRealtime();
+            worker.execute(() -> {
+                Log.i(TAG, "Tile request dequeued after " + (SystemClock.elapsedRealtime() - queued) + " ms");
+                toggleFromTile(priorStart);
+            });
         }
+    }
+
+    private static final class TileExpired extends IllegalStateException {
+        TileExpired() { super("切换未提交，已超时，请重新点按"); }
+    }
+
+    private static void requireFreshClick(long submitBy) {
+        if (submitBy <= 0 || SystemClock.elapsedRealtime() >= submitBy) throw new TileExpired();
     }
 
     private void toggleFromTile(int startId) {
         tileCommand = true;
         tileError = null;
+        tileSettled = null;
         try {
+            requireFreshClick(TileRequests.submitBy());
             if (destroying) throw new IllegalStateException("热点服务已关闭，请重试");
+            // For our live plan, don't run the full dashboard/root status read before submitting
+            // close. The locked retire script still checks the exact owner and AP identity and
+            // preserves an ordinary hotspot. A vanished session is not a request to reopen it.
+            if (active && ownedPlan != null) {
+                transition(false, startId);
+                return;
+            }
             SessionKernelStatus.State state = SessionKernelStatus.read();
-            if (state == SessionKernelStatus.State.COMMITTED || state == SessionKernelStatus.State.PAUSED) {
+            requireFreshClick(TileRequests.submitBy());
+            if (state.canRequestRetire()) {
                 transition(false, startId);
             } else if (state == SessionKernelStatus.State.ABSENT) {
                 SafeRoot.Result dump = SafeRoot.exec("dumpsys tethering", 4_000L);
@@ -116,6 +148,7 @@ public final class SharingService extends Service {
                 if (mode == OrdinaryHotspot.Mode.ORDINARY) {
                     publish("STARTING", "正在关闭普通热点…", false, true);
                     runOrdinary(OrdinaryHotspot.stop(), "普通热点未能关闭");
+                    tileSettled = TileFeedback.OFF;
                     publish("OFF", "普通热点已关闭", false, false);
                 } else if (mode == OrdinaryHotspot.Mode.OFF) {
                     if (hasVisibleVpn()) {
@@ -126,6 +159,7 @@ public final class SharingService extends Service {
                         if (!OrdinaryHotspot.valid(config[0], config[1])) throw new IllegalStateException("已保存的热点配置不可用");
                         publish("STARTING", "正在开启普通热点…", false, true);
                         runOrdinary(OrdinaryHotspot.start(config[0], config[1]), "普通热点未能开启");
+                        tileSettled = TileFeedback.ORDINARY;
                         publish("OFF", "普通热点已开启（未共享代理网络）", false, false);
                     }
                 } else {
@@ -142,6 +176,7 @@ public final class SharingService extends Service {
             publish("ERROR", text, false, false);
         } finally {
             tileCommand = false;
+            tileResult = tileError == null ? tileSettled : null;
             updateTile(tileError == null ? TILE_IDLE : TILE_FAILED, tileError == null ? "" : tileError);
             if (!active) {
                 TileRequests.release(tileBinder);
@@ -172,37 +207,42 @@ public final class SharingService extends Service {
     private void updateTile(int phase, String message) { updateTile(this, phase, message); }
 
     static void updateTile(android.content.Context context, int phase, String message) {
+        if (phase != TILE_IDLE) tileResult = null;
+        if (phase != TILE_WORKING || TileFeedback.SWITCHING.equals(message)) tileReceipt = null;
         tileMessage = message;
         tilePhase = phase;
+        ShareTileService.transactionChanged();
         context.getContentResolver().notifyChange(SessionControlProvider.URI, null);
     }
 
     private void transition(boolean requested, int startId) {
         if (destroying || changing) return;
-        if (dirty) {
+        if (tileCommand) requireFreshClick(TileRequests.submitBy());
+        if (dirty && requested) {
             if (SessionKernelStatus.read() != SessionKernelStatus.State.ABSENT) {
                 publish("ERROR", "旧会话尚未确认清理，请核对后再试", false, false);
                 return;
             }
             dirty = false;
         }
-        if (!requested) {
+        // The tile has already classified its click. Root independently validates owner, AP
+        // instance and every resource under the operation lock, including after process recovery.
+        if (!requested && !tileCommand) {
             SessionKernelStatus.State evidence = SessionKernelStatus.read();
-            if (evidence != SessionKernelStatus.State.COMMITTED
-                    && evidence != SessionKernelStatus.State.PAUSED
-                    && evidence != SessionKernelStatus.State.FOREIGN_HOTSPOT) {
+            if (!evidence.canRequestRetire()) {
                 publish("ERROR", "无法核实当前共享会话，未切换热点", false, false);
                 return;
             }
-            reconnect.reset();
         }
+        if (!requested) reconnect.reset();
         if (requested && active) {
             if (reconnect.waiting()) publish("RECONNECTING", "等待代理网络恢复（最多 5 秒）", true, false);
             else publish("ACTIVE", "IPv4 代理共享已接管；下游 IPv6 已停用", true, false);
             return;
         }
+        boolean wasActive = active, wasDirty = dirty;
         changing = true;
-        publish("STARTING", requested ? "正在接管热点，请稍候" : "正在撤销共享", false, true);
+        publish("STARTING", requested ? "正在开启共享…" : "正在关闭并清理…", false, true);
         try {
             String reply;
             if (requested) {
@@ -212,13 +252,20 @@ public final class SharingService extends Service {
                 if (!RootScript.ok(reply)) throw new IllegalStateException(reason(reply, "未能开启共享"));
                 ownedPlan = plan;
             } else {
-                reply = stageAndRun(RootScript.RETIRE_SCRIPT, RootScript.RETIRE_RESULT, RootScript.retire());
-                if (!RootScript.ok(reply)) throw new IllegalStateException(reason(reply, "撤销未能完成"));
+                // Mark the attempt before launch: neither the catch path, the monitor, nor
+                // onDestroy may issue a second retire just because the result was not observed.
+                active = false;
+                dirty = true;
+                retireVerified(ownedPlan);
+                dirty = false;
+                ownedPlan = null;
             }
             active = requested;
+            // Verified retire can preserve a foreground ordinary hotspot; probe after that case.
+            if (tileCommand && requested) tileSettled = TileFeedback.PROXY;
             changing = false;
             publish(active ? "ACTIVE" : "OFF",
-                    active ? "IPv4 代理共享已接管；下游 IPv6 已停用" : "共享已关闭，普通热点已恢复", active, false);
+                    active ? "IPv4 代理共享已接管；下游 IPv6 已停用" : "代理共享已关闭", active, false);
             Log.i(TAG, requested ? "Session armed by single root transaction" : "Session retired");
             if (!active) {
                 if (!tileCommand) TileRequests.release(tileBinder);
@@ -227,6 +274,7 @@ public final class SharingService extends Service {
         } catch (RuntimeException error) {
             String reason = error.getMessage();
             Log.w(TAG, "Transition failed: " + reason);
+            if (error instanceof TileExpired) { active = wasActive; dirty = wasDirty; }
             // A failure to observe a detached result does not prove the transaction failed.
             // In particular, do not start a competing retire for an enable/refusal or timeout.
             changing = false;
@@ -243,28 +291,42 @@ public final class SharingService extends Service {
      * same file instead of re-running anything.
      */
     private String stageAndRun(String scriptPath, String resultPath, String script) {
-        SafeRoot.Result launch = SafeRoot.exec(RootScript.submit(scriptPath, resultPath, script, tileCommand));
-        if (launch.code != 0) throw new IllegalStateException("无法启动事务脚本");
-        FreezeGuard budget = new FreezeGuard(150_000L, SystemClock::elapsedRealtime);
-        while (!budget.expired()) {
-            SafeRoot.Result poll = SafeRoot.exec(RootScript.poll(resultPath));
-            String text = poll.out;
-            if (text.contains("READY")) {
-                // The result file's own content follows the marker.
-                return text.substring(text.indexOf("READY"));
-            }
-            try {
-                long start = SystemClock.elapsedRealtime();
-                Thread.sleep(1000L);
-                budget.accountSleep(1000L, SystemClock.elapsedRealtime() - start);
-            } catch (InterruptedException error) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("等待超时");
-            }
+        String operationId = tileCommand ? TileRequests.operationId()
+                : java.util.UUID.randomUUID().toString().replace("-", "");
+        long deadline = tileCommand ? TileRequests.submitBy() : 0L;
+        if (tileCommand) requireFreshClick(deadline);
+        long start = SystemClock.elapsedRealtime();
+        if (tileCommand) tileReceipt = new TileReceipt(resultPath, operationId);
+        SafeRoot.Result launch = SafeRoot.exec(RootScript.submitTracked(scriptPath, resultPath, script,
+                tileCommand, operationId, deadline));
+        if ("BUSY".equals(launch.out.trim())) throw new IllegalStateException("上一笔切换仍在执行，请稍后再试");
+        if (launch.code != 0 || !"LAUNCHED".equals(launch.out.trim())) {
+            throw new IllegalStateException("无法确认事务已启动");
         }
-        // A watchdog timeout does not mean the script died; report what it managed to write so a
-        // later status check can recover instead of guessing.
-        String tail = SafeRoot.exec("cat " + resultPath + " 2>/dev/null").out;
+        SafeRoot.Result done = null;
+        try {
+            done = SafeRoot.exec(RootScript.awaitCompletion(resultPath, operationId), 155_000L);
+        } catch (RuntimeException delayedRead) {
+            // The detached operation may have finished while OriginOS held this process frozen.
+            if (Thread.currentThread().isInterrupted()) throw delayedRead;
+            Log.i(TAG, "Waiter interrupted by timing; checking the same receipt");
+        }
+        if (done == null || done.code != 0) {
+            // Read back exactly once; never submit another transaction here.
+            done = SafeRoot.exec(RootScript.readCompletion(resultPath, operationId), 5_000L);
+        }
+        int newline = done.out.indexOf('\n');
+        if (done.code == 0 && newline >= 0) {
+            String receipt = done.out.substring(0, newline).trim();
+            String output = done.out.substring(newline + 1);
+            if ("READY 124".equals(receipt) && "VPTEXPIRED".equals(output.trim())) throw new TileExpired();
+            Log.i(TAG, "Detached " + scriptPath.substring(scriptPath.lastIndexOf('/') + 1) + " " + receipt
+                    + " after " + (SystemClock.elapsedRealtime() - start) + " ms, step=" + lastStep(output));
+            if ("READY 0".equals(receipt) || (receipt.matches("READY [0-9]+")
+                    && !RootScript.ok(output) && RootScript.failure(output) != null)) return output;
+        }
+        // The waiter timing out cannot tell us whether the independent root transaction stopped.
+        String tail = SafeRoot.exec("tail -n 40 " + resultPath + " 2>/dev/null").out;
         throw new IllegalStateException("热点切换结果未确认：" + lastStep(tail));
     }
 
@@ -278,12 +340,6 @@ public final class SharingService extends Service {
             last = text.substring("STEP ".length());
         }
         return last == null ? "无输出" : last;
-    }
-
-    /** Stages a generated script as a root-only file, so execution needs only its path. */
-    private void stage(String path, String script) {
-        SafeRoot.Result result = SafeRoot.exec(RootScript.staging(path, script));
-        if (result.code != 0) throw new IllegalStateException("无法写入事务脚本");
     }
 
     /**
@@ -419,19 +475,26 @@ public final class SharingService extends Service {
         worker.schedule(this::retryVpn, delay, TimeUnit.MILLISECONDS);
     }
 
+    /** VPTOK from this transaction means absence was read back, not just that deletes ran. */
+    private void retireVerified(RootScript.Plan owner) {
+        String script = owner == null ? RootScript.retire() : RootScript.retire(owner.token);
+        String reply = stageAndRun(RootScript.RETIRE_SCRIPT, RootScript.RETIRE_RESULT, script);
+        if (!RootScript.ok(reply)) throw new IllegalStateException(reason(reply, "未确认撤销，共享记录已保留"));
+    }
+
     private void failed(String text) {
         active = false;
         changing = true;
+        dirty = true;
         try {
-            stage(RootScript.RETIRE_SCRIPT, RootScript.retire());
-            String reply = SafeRoot.exec("sh " + RootScript.RETIRE_SCRIPT).out;
-            if (!RootScript.ok(reply)) {
-                dirty = true;
-                text += "；规则尚未确认撤销，请重启后再试";
-            }
+            // Supervision can only retire the plan this worker armed. A replacement journal
+            // belongs to another owner, even when it has the same interface and priorities.
+            if (ownedPlan == null) throw new IllegalStateException("无法确认会话归属");
+            retireVerified(ownedPlan);
+            dirty = false;
+            ownedPlan = null;
         } catch (RuntimeException error) {
-            dirty = true;
-            text += "；无法撤销规则，请重启后再试";
+            text = "共享异常；未能确认安全撤销：" + error.getMessage();
         }
         changing = false;
         publish("ERROR", text, false, false);
@@ -439,6 +502,7 @@ public final class SharingService extends Service {
     }
 
     private void publish(String state, String message, boolean checked, boolean busy) {
+        if (tileCommand && busy) updateTile(TILE_WORKING, message);
         if (tileCommand && "ERROR".equals(state)) tileError = message;
         SessionControlProvider.publish(this, state, message, checked, busy);
     }
@@ -450,10 +514,7 @@ public final class SharingService extends Service {
             if (active) {
                 worker.execute(() -> {
                     try {
-                        stage(RootScript.RETIRE_SCRIPT, RootScript.retire());
-                        if (!RootScript.ok(SafeRoot.exec("sh " + RootScript.RETIRE_SCRIPT).out)) {
-                            Log.w(TAG, "Owner shutdown could not confirm retirement");
-                        }
+                        if (active && ownedPlan != null) retireVerified(ownedPlan);
                     } catch (RuntimeException error) {
                         Log.w(TAG, "Owner shutdown retirement failed");
                     }

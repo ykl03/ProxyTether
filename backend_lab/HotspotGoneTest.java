@@ -15,10 +15,10 @@ public final class HotspotGoneTest {
         ok(retire.contains("LocalHotspotState"), "retirement still recognises our own hotspot");
         ok(retire.contains("VPTNOTE ordinary hotspot is live; keeping it"),
                 "an ordinary hotspot is kept, not stopped");
-        ok(retire.contains("OURS=2") && retire.contains("if [ \"$OURS\" != 2 ]; then wait_ap_gone"),
-                "retirement does not wait for an ordinary hotspot to vanish");
-        ok(retire.contains("[ \"${OURS:-0}\" = 1 ] && [ -e \"/proc/sys/net/ipv6"),
-                "IPv6 is restored only for the hotspot we disabled it on");
+        ok(retire.contains("while [ \"$mode\" = local ]"), "do not wait for an ordinary hotspot to vanish");
+        ok(retire.contains("if [ -n \"$stopped_index\" ] && [ \"$mode\" = off ]")
+                && retire.contains("= \"$stopped_index\""), "restore IPv6 only on the original surviving AP");
+        ok(retire.contains("热点接口已替换，未关闭") && retire.contains("safe_file \"$A\""), "compare legacy and current ifindex before stop");
         ok(retire.contains("存在其他热点"), "an unrelated hotspot is never stopped or stripped");
         System.out.println("PASS " + checks + " hotspot-gone handling checks");
     }

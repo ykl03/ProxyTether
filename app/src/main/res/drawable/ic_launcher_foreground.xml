@@ -1,45 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  ProxyTether launcher icon.
-
-  Concept: a hotspot emitting signal (the share) with a shield-and-arrow core (the proxied path).
-  Drawn as adaptive-icon foreground so OriginOS can mask it to any shape without clipping.
--->
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp"
-    android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <!-- Emitted signal arcs, widening upward from the core. -->
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="4.6"
-        android:strokeLineCap="round"
-        android:pathData="M38,55 C34.5,45 34.5,37 38,29" />
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="4.6"
-        android:strokeLineCap="round"
-        android:pathData="M70,55 C73.5,45 73.5,37 70,29" />
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#BFE3FF"
-        android:strokeWidth="3.6"
-        android:strokeLineCap="round"
-        android:pathData="M28,62 C21,47 21,34 28,21" />
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#BFE3FF"
-        android:strokeWidth="3.6"
-        android:strokeLineCap="round"
-        android:pathData="M80,62 C87,47 87,34 80,21" />
-    <!-- Core: rounded shield holding a forward arrow (traffic leaving through the proxy). -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,50 L74,58 L74,68 C74,78.5 65.5,85.5 54,89 C42.5,85.5 34,78.5 34,68 L34,58 Z" />
-    <path
-        android:fillColor="#1B6FC4"
-        android:pathData="M54,60.5 L63.5,70 L57.5,70 L57.5,80 L50.5,80 L50.5,70 L44.5,70 Z" />
-</vector>
+<!-- The white glyph is centered on a transparent 108 dp layer for adaptive masking. -->
+<bitmap xmlns:android="http://schemas.android.com/apk/res/android"
+    android:src="@drawable/launcher_proxy_mask"
+    android:gravity="fill"
+    android:filter="true" />

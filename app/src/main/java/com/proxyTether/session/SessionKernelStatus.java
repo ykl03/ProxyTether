@@ -2,7 +2,14 @@ package com.proxyTether.session;
 
 /** Read-only root probe: the app may not see the AP interface or root-owned files. */
 final class SessionKernelStatus {
-    enum State { UNKNOWN, ABSENT, RESIDUE, PAUSED, COMMITTED, HOTSPOT_GONE, FOREIGN_HOTSPOT }
+    enum State {
+        UNKNOWN, ABSENT, RESIDUE, PAUSED, COMMITTED, HOTSPOT_GONE, FOREIGN_HOTSPOT;
+
+        boolean armed() { return this == COMMITTED || this == PAUSED; }
+        boolean canRequestRetire() {
+            return armed() || this == RESIDUE || this == HOTSPOT_GONE || this == FOREIGN_HOTSPOT;
+        }
+    }
 
     private static final String PROBE = "J=" + RootScript.STATE_FILE + "\n"
             + "A=" + RootScript.ARM_RESULT + "\n"

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Deep blue gradient plate behind the hotspot mark. -->
+<!-- Blue-to-indigo plate, shared by all launcher masks. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -13,8 +13,8 @@
                 android:endX="108"
                 android:endY="108"
                 android:type="linear">
-                <item android:offset="0" android:color="#FF2C8BF0" />
-                <item android:offset="1" android:color="#FF11497F" />
+                <item android:offset="0" android:color="#FF147AAE" />
+                <item android:offset="1" android:color="#FF492A9F" />
             </gradient>
         </aapt:attr>
     </path>

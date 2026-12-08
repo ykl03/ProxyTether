@@ -17,14 +17,24 @@ public final class StaleSessionCleanupTest {
         check(!s.contains("cmd wifi"));
         check(!s.contains("fib=$(ip -4 route"));
         check(!s.contains("v4=$(iptables"));
-        check(s.indexOf("LocalHotspotState") < s.indexOf("delete_tagged iptables"));
+        check(s.indexOf("LocalHotspotState") < s.indexOf("\nremove_owned ||"));
+        check(s.contains("--noflush -w 2") && s.contains("ip -4 -batch -"));
         check(!s.contains("-j ACCEPT"));
         check(!s.contains("eval ") && !s.contains(". \"$J\""));
-        check(s.contains("[ ! -L \"$J\" ]"));
+        check(s.contains("safe_file \"$J\""));
         check(s.contains("无记录但仍有残留"));
         check(s.contains("snapshot\nclean || die"));
+        check(RootScript.retire("abcdef123456").contains("batch=0; remove_owned || :"));
         check(s.contains("set -f"));
         if (args.length == 1) java.nio.file.Files.write(java.nio.file.Paths.get(args[0]), s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        if (args.length == 2) {
+            // Used by verified_shutdown_test.sh; replace device paths, not validation or deletion logic.
+            String retire = RootScript.retire("abcdef123456").replace(RootScript.STATE_DIR, "state")
+                    .replace("/sys/class/net/", "sys/").replace("/proc/sys/net/ipv6/conf/", "sys/");
+            java.nio.file.Files.write(java.nio.file.Paths.get(args[0]), retire.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            String arm = RootScript.arm(new RootScript.Plan("abcdef123456", "tun0", 73, "1.1.1.1", 18399, 17690, 17691));
+            java.nio.file.Files.write(java.nio.file.Paths.get(args[1]), arm.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
         System.out.println("PASS " + n + " manual stale journal guard checks");
     }
 }

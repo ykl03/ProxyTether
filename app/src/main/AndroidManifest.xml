@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.proxyTether"
-    android:versionCode="1"
-    android:versionName="1.0.0">
+    android:versionCode="2"
+    android:versionName="1.0.1-systemui-lab">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -49,6 +49,7 @@
         <!-- Exported so Settings can open this app's UI. Also the tile's long-press target. -->
         <activity
             android:name="com.proxyTether.session.ShareActivity"
+            android:theme="@style/ProxyTetherDashboard"
             android:exported="true"
             android:launchMode="singleTop">
             <intent-filter>

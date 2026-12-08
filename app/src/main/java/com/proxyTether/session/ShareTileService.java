@@ -1,12 +1,17 @@
 package com.proxyTether.session;
 
 import android.database.ContentObserver;
+import android.graphics.drawable.Icon;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.service.quicksettings.Tile;
 import android.service.quicksettings.TileService;
 import android.util.Log;
 import android.widget.Toast;
+
+import com.proxyTether.R;
 
 import java.lang.ref.WeakReference;
 import java.util.concurrent.ExecutorService;
@@ -16,7 +21,18 @@ import java.util.concurrent.Executors;
 public final class ShareTileService extends TileService {
     private static final String TAG = "ProxyTetherTile";
     private static final long REFRESH_MS = 2_500L;
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    // Remember the bound service even if an OEM stops listening while the tile is busy.
+    private static WeakReference<ShareTileService> bound = new WeakReference<>(null);
     private static WeakReference<ShareTileService> visible = new WeakReference<>(null);
+
+    static void transactionChanged() {
+        MAIN.post(() -> {
+            ShareTileService service = bound.get();
+            if (service == null || service.destroyed) return;
+            if (!service.showTransaction()) service.refresh();
+        });
+    }
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService probeWorker = Executors.newSingleThreadExecutor(
             task -> new Thread(task, "ProxyTether-tile-probe"));
@@ -26,15 +42,21 @@ public final class ShareTileService extends TileService {
     };
     // Main-thread fields. Coalesce observer and timer events, and never queue sleeping work.
     private boolean listening, destroyed, observing, probing, refreshAgain;
-    private int previousState = -1;
-    private String previousSubtitle;
-    private String shownError;
+    private final TileFeedback.ReadOrder reads = new TileFeedback.ReadOrder();
+    private static final TileFeedback.FailureNotice failure = new TileFeedback.FailureNotice();
+    private TileFeedback previous;
+    private static final TileFeedback.OffLabel offLabel = new TileFeedback.OffLabel();
+    private final Runnable restoreOffLabel = () -> {
+        if (bound.get() == this && previous == TileFeedback.OFF) paint(TileFeedback.OFF);
+    };
 
     @Override public void onStartListening() {
         super.onStartListening();
         listening = true;
         visible = new WeakReference<>(this);
-        previousState = -1;
+        bound = new WeakReference<>(this);
+        reads.next();
+        previous = null;
         Log.i(TAG, "Listening started");
         if (!observing) {
             try {
@@ -54,6 +76,8 @@ public final class ShareTileService extends TileService {
 
     @Override public void onDestroy() {
         destroyed = true;
+        main.removeCallbacks(restoreOffLabel);
+        if (bound.get() == this) bound.clear();
         stopListening();
         probeWorker.shutdownNow();
         super.onDestroy();
@@ -61,6 +85,7 @@ public final class ShareTileService extends TileService {
 
     private void stopListening() {
         listening = false;
+        reads.next();
         if (visible.get() == this) visible.clear();
         refreshAgain = false;
         main.removeCallbacks(tick);
@@ -72,76 +97,149 @@ public final class ShareTileService extends TileService {
 
     @Override public void onClick() {
         super.onClick();
-        Log.i(TAG, "Click received");
-        if (isLocked()) unlockAndRun(this::dispatch);
-        else dispatch();
+        bound = new WeakReference<>(this);
+        if (SharingService.tilePhase() == SharingService.TILE_WORKING) {
+            refresh();
+            return;
+        }
+        long attempt = TileRequests.attempt();
+        failure.clear(); // A new attempt must not inherit the previous attempt's error window.
+        if (isLocked()) unlockAndRun(() -> dispatch(attempt));
+        else dispatch(attempt);
     }
 
-    private void dispatch() {
-        if (destroyed || SharingService.tilePhase() == SharingService.TILE_WORKING) return;
-        shownError = null;
-        TileRequests.click(this);
+    private void dispatch(long attempt) {
+        if (destroyed) return;
+        TileRequests.click(this, attempt, () -> {
+            reads.next();
+            paint(TileFeedback.working(TileFeedback.SWITCHING));
+        });
         refresh();
     }
 
-    private void refresh() {
-        if (!listening || destroyed) return;
-        main.removeCallbacks(tick);
-        main.postDelayed(tick, REFRESH_MS);
+    /** Transient states always outrank readbacks. Never turn blue on a tap or root broadcast alone. */
+    private boolean showTransaction() {
         int phase = SharingService.tilePhase();
         if (phase == SharingService.TILE_WORKING) {
-            paint(previousState == Tile.STATE_ACTIVE ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE,
-                    SharingService.tileMessage());
+            if (publishedReceipt == null || publishedReceipt != SharingService.tileReceipt()) {
+                paint(TileFeedback.working(SharingService.tileMessage()));
+            }
+            return true;
+        }
+        if (phase == SharingService.TILE_FAILED) {
+            TileFeedback error = TileFeedback.failed(SharingService.tileMessage());
+            long now = SystemClock.elapsedRealtime();
+            if (failure.observe(TileRequests.attempt(), error.detail, now)) {
+                Toast.makeText(this, error.detail, Toast.LENGTH_LONG).show();
+            }
+            if (failure.visible(now)) {
+                paint(error);
+                return true;
+            }
+        }
+        if (phase == SharingService.TILE_IDLE) {
+            TileFeedback verified = SharingService.tileResult();
+            if (verified != null && previous != null && previous.kind == TileFeedback.Kind.WORKING) paint(verified);
+        }
+        return false;
+    }
+
+    private void refresh() {
+        if (destroyed || (!listening && !hasPendingDisplay())) return;
+        main.removeCallbacks(tick);
+        if (listening) main.postDelayed(tick, REFRESH_MS);
+        if (showTransaction()) {
+            if (listening) readReceipt(() -> {});
             return;
         }
         if (probing) { refreshAgain = true; return; }
         probing = true;
+        long order = reads.next(), attempt = TileRequests.attempt();
         probeWorker.execute(() -> {
-            TileState state = readState();
+            TileFeedback state = readState();
             main.post(() -> {
                 probing = false;
-                if (!listening || destroyed) return;
-                if (SharingService.tilePhase() != SharingService.TILE_WORKING) {
-                    paint(state.state, state.subtitle);
-                    if (SharingService.tilePhase() == SharingService.TILE_FAILED) {
-                        String error = SharingService.tileMessage();
-                        if (!error.equals(shownError)) {
-                            shownError = error;
-                            Toast.makeText(this, error, Toast.LENGTH_SHORT).show();
-                        }
-                    }
-                }
+                publishRead(order, attempt, state);
                 if (refreshAgain) { refreshAgain = false; refresh(); }
             });
         });
     }
 
-    static void refreshOnRootCompletion(Runnable finished) {
-        ShareTileService service = visible.get();
-        if (service == null || !service.listening) { finished.run(); return; }
-        // Broadcast delivery wakes a suspended receiver. Read once while it is live; don't
-        // queue this behind the periodic probe or wait for the service's next poll.
-        new Thread(() -> {
-            TileState verified = readState();
-            service.main.post(() -> {
-                try {
-                    if (service.listening && !service.destroyed) service.paint(verified.state, verified.subtitle);
-                } finally { finished.run(); }
-            });
-        }, "ProxyTether-tile-completion").start();
+    private boolean hasPendingDisplay() {
+        return previous != null && previous.kind == TileFeedback.Kind.WORKING;
     }
 
-    private static TileState readState() {
+    private void publishRead(long order, long attempt, TileFeedback state) {
+        if (destroyed || (!listening && !hasPendingDisplay())
+                || !reads.current(order) || attempt != TileRequests.attempt()) return;
+        if (!showTransaction()) paint(state);
+    }
+
+    private SharingService.TileReceipt publishedReceipt;
+    private boolean readingReceipt;
+
+    static void refreshOnRootCompletion(Runnable finished) {
+        ShareTileService service = bound.get();
+        if (service == null || service.destroyed || (!service.listening && !service.hasPendingDisplay())) {
+            finished.run();
+            return;
+        }
+        if (!service.readReceipt(finished)) {
+            service.refresh();
+            finished.run();
+        }
+    }
+
+    private boolean readReceipt(Runnable finished) {
+        SharingService.TileReceipt ticket = SharingService.tileReceipt();
+        if (readingReceipt || ticket == null || ticket == publishedReceipt) return false;
+        readingReceipt = true;
+        long attempt = TileRequests.attempt();
+        new Thread(() -> {
+            TileFeedback result = verifiedReceipt(ticket);
+            main.post(() -> {
+                try {
+                    readingReceipt = false;
+                    if (!destroyed && (listening || hasPendingDisplay()) && result != null
+                            && attempt == TileRequests.attempt() && SharingService.tileReceipt() == ticket) {
+                        reads.next();
+                        publishedReceipt = ticket;
+                        paint(result);
+                        Log.i(TAG, "Published independently verified root receipt");
+                    }
+                } finally { finished.run(); }
+            });
+        }, "ProxyTether-tile-receipt").start();
+        return true;
+    }
+
+    private static TileFeedback verifiedReceipt(SharingService.TileReceipt ticket) {
+        try {
+            SafeRoot.Result receipt = SafeRoot.exec(RootScript.readCompletion(ticket.path, ticket.id), 2_000L);
+            if (receipt.code != 0 || !receipt.out.startsWith("READY 0\n") || !RootScript.ok(receipt.out)) return null;
+            TileFeedback state = readState();
+            if (RootScript.ARM_RESULT.equals(ticket.path)) return state == TileFeedback.PROXY ? state : null;
+            return state == TileFeedback.OFF || state == TileFeedback.ORDINARY ? state : null;
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Could not verify detached receipt", error);
+            return null;
+        }
+    }
+
+    private static TileFeedback readState() {
         try {
             switch (SessionKernelStatus.read()) {
-                case COMMITTED: return new TileState(Tile.STATE_ACTIVE, "代理共享已开启");
-                case PAUSED: return new TileState(Tile.STATE_ACTIVE, "等待代理网络恢复");
+                case COMMITTED: return TileFeedback.PROXY;
+                case PAUSED: return TileFeedback.PAUSED;
+                case RESIDUE:
+                case HOTSPOT_GONE:
+                case FOREIGN_HOTSPOT: return TileFeedback.RESIDUE;
                 case ABSENT:
                     SafeRoot.Result result = SafeRoot.exec("dumpsys -t 4 tethering", 5_000L);
                     if (result.code != 0) break;
                     switch (OrdinaryHotspot.mode(result.out)) {
-                        case ORDINARY: return new TileState(Tile.STATE_ACTIVE, "普通热点已开启");
-                        case OFF: return new TileState(Tile.STATE_INACTIVE, "已关闭");
+                        case ORDINARY: return TileFeedback.ORDINARY;
+                        case OFF: return TileFeedback.OFF;
                         default: break;
                     }
                     break;
@@ -151,29 +249,43 @@ public final class ShareTileService extends TileService {
             Log.w(TAG, "Read hotspot state failed", error);
         }
         // Keep a tap available for reporting a detailed refusal; only verified active turns blue.
-        return new TileState(Tile.STATE_INACTIVE, "状态待核实");
+        return TileFeedback.UNKNOWN;
     }
 
-    private void paint(int state, String subtitle) {
-        if (destroyed || (state == previousState && subtitle.equals(previousSubtitle))) return;
+    private void paint(TileFeedback stateToShow) {
+        if (destroyed) return;
+        long now = SystemClock.uptimeMillis();
+        TileFeedback view = offLabel.display(stateToShow, now);
+        main.removeCallbacks(restoreOffLabel);
+        if (view == TileFeedback.OFF) main.postDelayed(restoreOffLabel, offLabel.remaining(now));
+        if (view.sameAs(previous)) return;
         try {
             Tile tile = getQsTile();
             if (tile == null) return;
+            int state = Tile.STATE_INACTIVE;
+            int icon = R.drawable.ic_tile_inactive;
+            switch (view.kind) {
+                case ON: state = Tile.STATE_ACTIVE; break; // On/off share the chain glyph; SystemUI colors the state.
+                case WORKING: icon = R.drawable.ic_tile_working; break; // OriginOS may stop listening to unavailable tiles.
+                case FAILURE: break; // No warning glyph: the label and toast carry the reason.
+                default: break;
+            }
             tile.setState(state);
-            tile.setSubtitle(subtitle);
-            tile.setStateDescription(subtitle);
+            tile.setIcon(Icon.createWithResource(this, icon));
+            tile.setLabel(view.label); // OriginOS can omit third-party tile subtitles entirely.
+            tile.setSubtitle(view.detail);
+            tile.setContentDescription(view.label + "，" + view.detail);
+            if (Build.VERSION.SDK_INT >= 30) {
+                // Keep the ticket on settled states too: the SystemUI bridge uses it to
+                // finish the 1.5 s hold even while this process is frozen.
+                String id = TileRequests.operationId();
+                tile.setStateDescription(id == null ? view.detail : "pxt:" + id);
+            }
             tile.updateTile();
-            previousState = state;
-            previousSubtitle = subtitle;
-            Log.i(TAG, "Published state=" + state + " " + subtitle);
+            previous = view;
+            Log.i(TAG, "Published state=" + state + " " + view.label);
         } catch (RuntimeException error) {
             Log.w(TAG, "Could not update tile", error);
         }
-    }
-
-    private static final class TileState {
-        final int state;
-        final String subtitle;
-        TileState(int state, String subtitle) { this.state = state; this.subtitle = subtitle; }
     }
 }

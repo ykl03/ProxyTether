@@ -142,6 +142,7 @@ public final class RootScript {
         s.append("NAT_COUNT=").append(plan.physical == null ? 3 : 4).append('\n');
         if (plan.scope != null) s.append(SplitIpv4Rules.bindings(plan.scope, plan.physical)).append(SplitIpv4Rules.UPLINK_CHECK);
         s.append(HELPERS);
+        s.append("phase prepare\n");
 
         s.append("mkdir -p \"$STATEDIR\" || die '无法创建状态目录'\n");
         // Traversable and listable by all, writable only by root: the app needs to observe the
@@ -154,51 +155,27 @@ public final class RootScript {
         // only tagged state at this moment belongs to a session that is still valid. Registering
         // the trap first meant a stray "arm" request on an already-armed device wiped the live
         // session instead of leaving it alone.
-        s.append("if $V4 -S 2>/dev/null | grep -q 'pxt4:' || $V6 -S 2>/dev/null | grep -q 'pxt4:'; then\n");
-        s.append("  echo \"VPTFAIL 已有共享会话在运行；如需重开请先关闭\" >&2\n");
-        s.append("  exit 21\n");
-        s.append("fi\n");
-        s.append("if ip -4 rule show 2>/dev/null | grep -qE \"^($PRIO|$TERM):\"; then\n");
-        s.append("  echo \"VPTFAIL 策略优先级已被占用\" >&2\n");
-        s.append("  exit 22\n");
-        s.append("fi\n");
-        s.append("[ -f \"$SECRETFILE\" ] || { echo \"VPTFAIL 缺少热点凭据文件\" >&2; exit 23; }\n");
+        // Verify that every reserved namespace is empty; absence of a comment alone does not
+        // authorize adopting an existing empty chain. pipefail distinguishes failed listings.
+        s.append("set -o pipefail\n");
+        s.append("scan() { hits=$(\"$@\" | awk '/pxt4:|PXT4_/ {found=1} END {print found+0}') || die '无法读取防火墙'; [ \"$hits\" = 0 ] || die '已有共享会话在运行；请先核对旧记录'; }\n");
+        s.append("scan $V4 -S; scan $V6 -S; scan $V4 -t nat -S\n");
+        s.append("policy=$(ip -4 rule show) || die '无法读取策略路由'\nif printf '%s\\n' \"$policy\" | grep -E \"^($PRIO|$TERM):\" >/dev/null; then die '策略优先级已被占用'; fi\n");
+        s.append("[ -f \"$SECRETFILE\" ] || die '缺少热点凭据文件'\n");
         s.append("[ ! -e \"$STATEFILE\" ] && [ ! -L \"$STATEFILE\" ] || die '存在未清理的旧共享记录'\n");
-        // Pipe, never capture: `ip -4 route show table all` is easily hundreds of KB and mksh
-        // refuses to expand it as a single argument ("Argument list too long").
-        s.append("if ip -4 route show table all 2>/dev/null | grep -Eq \" table $TBL( |$)\"; then die '共享路由表已被占用'; fi\n");
+        s.append("used=$(ip -4 route show table all | awk -v t=\"$TBL\" '{for(i=1;i<NF;i++)if($i==\"table\" && $(i+1)==t)used=1} END {print used+0}') || die '无法读取路由表'\n[ \"$used\" = 0 ] || die '共享路由表已被占用'\n");
+        s.append("set +o pipefail\n");
         if (plan.scope != null) s.append("check_up || die 'Android 普通上游已改变，请重新开启'\n");
 
         // A failure after the first mutation must not leave a half-built session behind. The
         // rollback is defined here, before anything is touched, and the EXIT trap runs it on any
         // non-zero exit. Rollback itself is best effort: it must never mask the original reason.
-        s.append("cleanup_partial() {\n");
-        s.append("  trap - EXIT\n");
-        s.append("  if [ \"${STARTED_LOCAL:-0}\" = 1 ]; then cmd wifi stop-lohs >/dev/null 2>&1; wait_ap_gone || { echo 'VPTNOTE 热点未确认关闭，保留保护规则'; return; }; fi\n");
-        s.append("  $V4 -S FORWARD 2>/dev/null | grep -qF -- \"$TAG\" && del_tagged '' FORWARD\n");
-        s.append("  $V4 -S INPUT 2>/dev/null | grep -qF -- \"$TAG\" && del_tagged '' INPUT\n");
-        s.append("  del_tagged_v6 OUTPUT\n");
-        s.append("  del_tagged_v6 INPUT\n");
-        s.append("  del_tagged_v6 FORWARD\n");
-        s.append("  del_tagged nat PREROUTING\n");
-        s.append("  del_tagged nat POSTROUTING\n");
-        s.append("  if [ -n \"${AP:-}\" ]; then\n");
-        s.append("    del_tagged '' \"$GATE\"\n");
-        s.append("    del_tagged '' \"$ALLOW\"\n");
-        s.append("    del_tagged '' \"$INCH\"\n");
-        s.append("    ip -4 rule del priority \"$PRIO\" iif \"$AP\" lookup \"$TBL\" 2>/dev/null || true\n");
-        s.append("    ip -4 rule del priority \"$TERM\" iif \"$AP\" unreachable 2>/dev/null || true\n");
-        s.append("    ip -4 route del table \"$TBL\" default dev \"$VPN\" proto static scope link 2>/dev/null || true\n");
-        if (plan.scope != null) s.append("    remove_split_routes || return\n");
-        s.append("    for c in \"$ALLOW\" \"$INCH\" \"$GATE\"; do\n");
-        s.append("      if $V4 -S \"$c\" >/dev/null 2>&1 && [ \"$($V4 -S \"$c\" | grep -c '^-A ')\" = 0 ]; then\n");
-        s.append("        $V4 -X \"$c\" 2>/dev/null || true\n");
-        s.append("      fi\n");
-        s.append("    done\n");
-        s.append("  fi\n");
-        s.append("  rm -f \"$STATEFILE\"\n");
-        s.append("  echo CLEANED_PARTIAL >&2\n");
-        s.append("}\n");
+        s.append("cleanup_partial() {\n  trap - EXIT\n");
+        // No global stop or guessed deletion before the AP and its ifindex have been identified.
+        // Once the journal exists it also covers partial installs (a subset of the original plan).
+        s.append("  if [ -f \"$STATEFILE\" ]; then\n  (\n")
+                .append(StaleSessionCleanup.rollback(plan.token))
+                .append("  ) >/dev/null && echo CLEANED_PARTIAL >&2\n  fi\n}\n");
         s.append("trap 'cleanup_partial' EXIT\n");
         s.append("AP=\n");
         s.append("echo STEP prepare\n");
@@ -213,234 +190,124 @@ public final class RootScript {
         // Recreate the hotspot so clients re-read their network configuration. Local-only mode is
         // required: with no global upstream the BPF forwarding maps stay empty, which was measured
         // on this device and is what makes the accelerated path unable to carry traffic.
-        s.append("echo STEP stop-hotspot\n");
+        s.append("echo STEP stop-hotspot\nphase stop-start\n");
         s.append("cmd wifi stop-lohs >/dev/null 2>&1 || true\n");
         s.append("cmd wifi stop-softap >/dev/null 2>&1 || true\n");
         s.append("wait_ap_gone || die '热点无法关闭'\n");
 
-        s.append("echo STEP start-hotspot\nSTARTED_LOCAL=1\n");
+        s.append("echo STEP start-hotspot\nphase start-command\nSTARTED_LOCAL=1\n");
         s.append("cmd wifi start-lohs \"$SSID\" \"$SEC\" \"$PASS\" >/dev/null 2>&1 || true\n");
+        s.append("phase wait-ap\n");
         s.append("AP=$(wait_ap_up) || die '热点未能就绪'\n");
         if (plan.scope != null) s.append("live=$(tether_section) || die '无法核验隔离热点'; printf '%s\\n' \"$live\" | grep -Fxq \"    $AP - LocalHotspotState - lastError = 0\" || die '热点不是隔离模式'; printf '%s\\n' \"$live\" | grep -Fxq '    Current upstream interface(s): null' || die '系统热点已存在转发上游'\n");
         s.append("APIDX=$(ifindex \"$AP\")\n");
         s.append("[ -n \"$APIDX\" ] || die '接口索引不可用'\n");
+        // Record immutable cleanup authority before the first kernel rule or interface change.
+        // No empty fields: the legacy readback parser rejects empty key=value tokens.
+        s.append("{ echo \"TAG=$TAG\"; echo \"AP=$AP\"; echo \"APIDX=$APIDX\"; echo \"VPN=$VPN\"; echo \"DNS=$DNS\"; echo \"TBL=$TBL\"; echo \"PRIO=$PRIO\"; echo \"TERM=$TERM\";\n");
+        if (plan.scope != null) {
+            s.append("  echo SPLIT=1; echo \"UP_ID=$UP_ID\"; echo VPN_PREFIXES=").append(String.join(",", plan.scope.vpn)).append('\n');
+            if (!plan.scope.direct.isEmpty()) {
+                s.append("  echo DIRECT_PREFIXES=").append(String.join(",", plan.scope.direct)).append("; echo \"UP_IFACE=$UP\"\n");
+                if (plan.physical.gateway != null) s.append("  echo \"UP_GATEWAY=$UP_GW\"\n");
+            }
+        }
+        s.append("} > \"$STATEFILE\" || die '无法记录共享归属'\nchmod 644 \"$STATEFILE\" || die '无法公开只读记录'\n");
+
         s.append("ADDR=$(ip -4 -o addr show dev \"$AP\" 2>/dev/null | awk '{print $4}' | head -1)\n");
         s.append("[ -n \"$ADDR\" ] || die '下游没有 IPv4 地址'\n");
         s.append("APIP=${ADDR%/*}\nPREFIX=${ADDR#*/}\n");
         s.append("SUBNET=$(mask \"$APIP\" \"$PREFIX\")\n");
 
+        // Rule tokens are serialized without quoting in the restore format. Validate the only
+        // values not obtained from the already validated plan or fixed literals.
+        s.append("printf '%s\\n' \"$AP\" | grep -Eq '^[A-Za-z0-9_.-]{1,15}$' || die '热点接口名无效'\n");
+        s.append("printf '%s\\n' \"$APIP\" | grep -Eq '^[0-9]+(\\.[0-9]+){3}$' || die '热点 IPv4 地址无效'\n");
+        s.append("printf '%s\\n' \"$PREFIX\" | grep -Eq '^[0-9]{1,2}$' || die '热点 IPv4 前缀无效'\n");
+        s.append("echo \"SUBNET=$SUBNET\" >> \"$STATEFILE\" || die '无法记录下游网段'\n");
+
         // No global prefix on the downstream means no client can be addressed over IPv6 at all.
-        s.append("echo STEP disable-downstream-ipv6\n");
+        s.append("echo STEP disable-downstream-ipv6\nphase install\n");
         s.append("echo 1 > \"/proc/sys/net/ipv6/conf/$AP/disable_ipv6\" || die '无法关闭下游 IPv6'\n");
         s.append("[ \"$(cat \"/proc/sys/net/ipv6/conf/$AP/disable_ipv6\")\" = 1 ] || die 'IPv6 关闭未生效'\n");
         s.append("if ip -6 -o addr show dev \"$AP\" 2>/dev/null | grep -q 'scope global'; then\n");
         s.append("  die '下游仍存在全局 IPv6 地址'\nfi\n");
 
-        s.append("echo STEP closed-gate\n");
-        s.append("$V4 -N \"$GATE\" || die '拦截链已存在'\n");
-        s.append("$V4 -A \"$GATE\" -m comment --comment \"$TAG\" -j DROP || die '拦截规则写入失败'\n");
-        s.append("$V4 -I FORWARD 1 -i \"$AP\" -m comment --comment \"$TAG\" -j \"$GATE\" || die '入向挂钩失败'\n");
-        s.append("$V4 -I FORWARD 1 -o \"$AP\" -m comment --comment \"$TAG\" -j \"$GATE\" || die '出向挂钩失败'\n");
+        s.append("echo STEP closed-gate\nphase firewall-closed-v4\n");
+        s.append("closed_v4() {\n");
+        s.append("  fw_rule -N \"$GATE\" || die '拦截链已存在'\n");
+        s.append("  fw_rule -A \"$GATE\" -m comment --comment \"$TAG\" -j DROP || die '拦截规则写入失败'\n");
+        s.append("  fw_rule -I FORWARD 1 -i \"$AP\" -m comment --comment \"$TAG\" -j \"$GATE\" || die '入向挂钩失败'\n");
+        s.append("  fw_rule -I FORWARD 1 -o \"$AP\" -m comment --comment \"$TAG\" -j \"$GATE\" || die '出向挂钩失败'\n");
+        s.append("  echo STEP input-isolation >&2\n");
+        s.append("  fw_rule -N \"$INCH\" || die '隔离链已存在'\n");
+        s.append("  fw_rule -A \"$INCH\" -p udp -m udp --sport 68 --dport 67 -m comment --comment \"$TAG\" -j ACCEPT || die 'DHCP 放行失败'\n");
+        s.append("  fw_rule -A \"$INCH\" -m comment --comment \"$TAG\" -j DROP || die '隔离规则写入失败'\n");
+        s.append("  fw_rule -I INPUT 1 -i \"$AP\" -m comment --comment \"$TAG\" -j \"$INCH\" || die '输入挂钩失败'\n");
+        s.append("}\nfw_stage iptables-restore iptables filter closed_v4 || die '无法建立关闭闸门和下游隔离'\n");
 
-        s.append("echo STEP input-isolation\n");
-        s.append("$V4 -N \"$INCH\" || die '隔离链已存在'\n");
-        s.append("$V4 -A \"$INCH\" -p udp -m udp --sport 68 --dport 67 -m comment --comment \"$TAG\" -j ACCEPT || die 'DHCP 放行失败'\n");
-        s.append("$V4 -A \"$INCH\" -m comment --comment \"$TAG\" -j DROP || die '隔离规则写入失败'\n");
-        s.append("$V4 -I INPUT 1 -i \"$AP\" -m comment --comment \"$TAG\" -j \"$INCH\" || die '输入挂钩失败'\n");
+        s.append("echo STEP ipv6-guards\nphase firewall-v6\n");
+        s.append("ipv6_guards() {\n");
+        s.append("  fw_rule -I OUTPUT 1 -o \"$AP\" -m comment --comment \"$TAG\" -j DROP || die 'IPv6 出向拦截失败'\n");
+        s.append("  fw_rule -I INPUT 1 -i \"$AP\" -m comment --comment \"$TAG\" -j DROP || die 'IPv6 入向拦截失败'\n");
+        s.append("  fw_rule -I FORWARD 1 -i \"$AP\" -m comment --comment \"$TAG\" -j DROP || die 'IPv6 转发拦截失败'\n");
+        s.append("  fw_rule -I FORWARD 1 -o \"$AP\" -m comment --comment \"$TAG\" -j DROP || die 'IPv6 回程拦截失败'\n");
+        s.append("}\nfw_stage ip6tables-restore ip6tables filter ipv6_guards || die '无法建立 IPv6 防护'\n");
 
-        s.append("echo STEP ipv6-guards\n");
-        s.append("$V6 -I OUTPUT 1 -o \"$AP\" -m comment --comment \"$TAG\" -j DROP || die 'IPv6 出向拦截失败'\n");
-        s.append("$V6 -I INPUT 1 -i \"$AP\" -m comment --comment \"$TAG\" -j DROP || die 'IPv6 入向拦截失败'\n");
-        s.append("$V6 -I FORWARD 1 -i \"$AP\" -m comment --comment \"$TAG\" -j DROP || die 'IPv6 转发拦截失败'\n");
-        s.append("$V6 -I FORWARD 1 -o \"$AP\" -m comment --comment \"$TAG\" -j DROP || die 'IPv6 回程拦截失败'\n");
-
-        s.append("echo STEP policy-route\n");
+        s.append("echo STEP policy-route\nphase policy-route\n");
         s.append("ip -4 rule add priority \"$PRIO\" iif \"$AP\" lookup \"$TBL\" || die '策略路由失败'\n");
         if (plan.scope == null) s.append("ip -4 route add table \"$TBL\" default dev \"$VPN\" proto static scope link || die '隧道路由失败'\n");
         else {
             s.append("[ \"$(ifindex \"$VPN\")\" = \"$VPNIDX\" ] && check_up || die 'VPN 或普通上游接口已改变'\n");
-            s.append(SplitIpv4Rules.ROUTES);
+            s.append(SplitIpv4Rules.ARM_ROUTES);
         }
         s.append("ip -4 rule add priority \"$TERM\" iif \"$AP\" unreachable || die '兜底策略失败'\n");
 
-        s.append("echo STEP tunnel-path\n");
-        s.append("$V4 -N \"$ALLOW\" || die '放行链已存在'\n");
+        s.append("echo STEP tunnel-path\nphase firewall-allow\n");
+        s.append("allow_v4() {\n");
+        s.append("  fw_rule -N \"$ALLOW\" || die '放行链已存在'\n");
         if (plan.scope == null) {
-            s.append("$V4 -A \"$ALLOW\" -s \"$SUBNET\" -i \"$AP\" -o \"$VPN\" -m comment --comment \"$TAG\" -j ACCEPT || die '出向放行失败'\n");
-            s.append("$V4 -A \"$ALLOW\" -d \"$SUBNET\" -i \"$VPN\" -o \"$AP\" -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment \"$TAG\" -j ACCEPT || die '回程放行失败'\n");
+            s.append("  fw_rule -A \"$ALLOW\" -s \"$SUBNET\" -i \"$AP\" -o \"$VPN\" -m comment --comment \"$TAG\" -j ACCEPT || die '出向放行失败'\n");
+            s.append("  fw_rule -A \"$ALLOW\" -d \"$SUBNET\" -i \"$VPN\" -o \"$AP\" -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment \"$TAG\" -j ACCEPT || die '回程放行失败'\n");
         } else s.append(SplitIpv4Rules.FILTER);
-        s.append("$V4 -A \"$ALLOW\" -m comment --comment \"$TAG\" -j DROP || die '放行链兜底失败'\n");
-        s.append("$V4 -t nat -A POSTROUTING -s \"$SUBNET\" -o \"$VPN\" -m comment --comment \"$TAG\" -j MASQUERADE || die '地址转换失败'\n");
-        s.append("for P in udp tcp; do\n");
-        s.append("  $V4 -t nat -A PREROUTING -s \"$SUBNET\" -d \"$APIP\" -i \"$AP\" -p $P -m $P --dport 53 ")
-                .append("-m comment --comment \"$TAG\" -j DNAT --to-destination \"$DNS\" || die 'DNS 重定向失败'\n");
-        s.append("done\n");
+        s.append("  fw_rule -A \"$ALLOW\" -m comment --comment \"$TAG\" -j DROP || die '放行链兜底失败'\n");
+        s.append("}\nfw_stage iptables-restore iptables filter allow_v4 || die '无法建立放行链'\n");
 
+        s.append("phase firewall-nat\n");
+        s.append("nat_v4() {\n");
+        s.append("  fw_rule -A POSTROUTING -s \"$SUBNET\" -o \"$VPN\" -m comment --comment \"$TAG\" -j MASQUERADE || die '地址转换失败'\n");
+        s.append("  for P in udp tcp; do\n");
+        s.append("    fw_rule -A PREROUTING -s \"$SUBNET\" -d \"$APIP\" -i \"$AP\" -p $P -m $P --dport 53 ")
+                .append("-m comment --comment \"$TAG\" -j DNAT --to-destination \"$DNS\" || die 'DNS 重定向失败'\n");
+        s.append("  done\n");
         if (plan.scope != null) s.append(SplitIpv4Rules.DIRECT_NAT);
-        s.append("echo STEP verify\n");
+        s.append("}\nfw_stage iptables-restore iptables nat nat_v4 || die '无法建立 NAT 规则'\n");
+        s.append("echo STEP verify\nphase verify\n");
         s.append("verify_armed || die '读回校验失败'\n");
         if (plan.scope != null) s.append(SplitIpv4Rules.DIGESTS);
 
-        s.append("{\n");
-        s.append("  echo \"TAG=$TAG\"\n  echo \"AP=$AP\"\n  echo \"SUBNET=$SUBNET\"\n");
-        s.append("  echo \"VPN=$VPN\"\n  echo \"DNS=$DNS\"\n  echo \"TBL=$TBL\"\n");
-        s.append("  echo \"PRIO=$PRIO\"\n  echo \"TERM=$TERM\"\n");
-        if (plan.scope != null) {
-            s.append("  echo \"SPLIT=1\"\n  echo \"UP_ID=${UP_ID:-0}\"\n  echo \"FIB_HASH=$FIB_HASH\"\n  echo \"ALLOW_HASH=$ALLOW_HASH\"\n  echo \"NAT_HASH=$NAT_HASH\"\n");
-        }
-        s.append("} > \"$STATEFILE\" || die '状态文件写入失败'\n");
-        // World-readable (not writable) so the app's own uid can decide whether a session is
-        // armed after a freeze has erased its memory. It holds no secret: interface names, a
-        // private subnet, the DNS address and the ownership token.
-        s.append("chmod 644 \"$STATEFILE\" 2>/dev/null || true\n");
+        // The early journal remains usable if the final digest append fails.
+        if (plan.scope != null) s.append("{ echo \"FIB_HASH=$FIB_HASH\"; echo \"ALLOW_HASH=$ALLOW_HASH\"; echo \"NAT_HASH=$NAT_HASH\"; } >> \"$STATEFILE\" || die '无法写入核验摘要'\n");
 
         // Opening the gate is the single activation step, and it happens last.
         if (plan.scope != null) s.append("[ \"$(ifindex \"$VPN\")\" = \"$VPNIDX\" ] && check_up || die '放行前网络已改变'\n");
-        s.append("echo STEP open-gate\n");
+        s.append("echo STEP open-gate\nphase open-gate\n");
         s.append("$V4 -R \"$GATE\" 1 -m comment --comment \"$TAG\" -j \"$ALLOW\" || die '放行链替换失败'\n");
         s.append("verify_open || die '放行校验失败'\n");
         s.append("rm -f \"$SECRETFILE\"\n");
         // Success disarms the rollback: everything must stay installed.
         s.append("trap - EXIT\n");
 
+        s.append("phase committed\n");
         s.append("echo \"SNAPSHOT TAG=$TAG AP=$AP APIDX=$APIDX APIP=$APIP SUBNET=$SUBNET VPN=$VPN DNS=$DNS TBL=$TBL\"\n");
         s.append("echo ").append(OK).append('\n');
         return s.toString();
     }
 
-    /** Retires the session. The hotspot stops first so nothing is routed while the path is removed. */
-    public static String retire() {
-        StringBuilder s = new StringBuilder(4096);
-        s.append("#!/system/bin/sh\nset -u\n");
-        s.append("V4=\"iptables -w 2\"\nV6=\"ip6tables -w 2\"\n");
-        s.append("GATE=PXT4_G4\nALLOW=PXT4_A4\nINCH=PXT4_I4\n");
-        s.append("STATEFILE=").append(STATE_FILE).append('\n');
-        s.append(HELPERS);
-        s.append(operationLock());
+    /** Retire only a journal-proven owner. The on-device script verifies absence before VPTOK. */
+    public static String retire() { return StaleSessionCleanup.retire(null); }
 
-        // A missing state file plus no tagged rules means nothing to undo; that is success, so a
-        // partial arm can still be cleaned up and a retry stays idempotent.
-        s.append("if [ ! -f \"$STATEFILE\" ]; then\n");
-        // No state file but tagged rules present: recover by discovering what we can from the
-        // live kernel instead of refusing. Refusing here would strand a half-built session
-        // forever, which is worse than a best-effort but verified cleanup.
-        s.append("  if $V4 -S 2>/dev/null | grep -q 'pxt4:' || $V6 -S 2>/dev/null | grep -q 'pxt4:'; then\n");
-        s.append("    echo STEP recover-without-state\n");
-        s.append("    TAG=$($V6 -S 2>/dev/null | grep -oE 'pxt4:[a-f0-9]{12}' | head -1)\n");
-        s.append("    [ -n \"$TAG\" ] || TAG=$($V4 -S 2>/dev/null | grep -oE 'pxt4:[a-f0-9]{12}' | head -1)\n");
-        s.append("    [ -n \"$TAG\" ] || die '存在残留规则但无法确定归属标记'\n");
-        // Derive the interface from any rule carrying our tag, not only the FORWARD hook: a
-        // previous partial retirement removes the hooks first, and the chain-internal rules still
-        // name the downstream via -i/-o. Searching only FORWARD made recovery impossible exactly
-        // in the case it exists for. A chain verdict (-j PXT4_*) never matches the interface
-        // pattern, because that requires a literal -i/-o followed by one word.
-        s.append("    AP=$({ $V4 -S 2>/dev/null; $V6 -S 2>/dev/null; } | grep -F -- \"$TAG\" ")
-                .append("| grep -oE '(^| )-[io] [A-Za-z0-9_][A-Za-z0-9_.-]*' ")
-                .append("| head -1 | awk '{print $2}')\n");
-        s.append("    if [ -z \"$AP\" ]; then\n");
-        // The tag was armed on a hotspot downstream. Prefer the interface the tag was actually
-        // installed on by looking for our own chain verdicts, which never name a VPN uplink.
-        s.append("      AP=$({ $V4 -S 2>/dev/null; $V6 -S 2>/dev/null; } | grep -F -- \"$TAG\" ")
-                .append("| grep -oE '-(i|o) (ap_br_|softap|wlan)[A-Za-z0-9_.-]*' ")
-                .append("| head -1 | awk '{print $2}')\n");
-        s.append("    fi\n");
-        // Never guess a VPN uplink: deleting rules keyed to the tunnel interface would be wrong.
-        s.append("    case \"${AP:-}\" in\n");
-        s.append("      ap_br_*|softap*|wlan[0-9]*) : ;;\n");
-        s.append("      *) AP=\"\";;\n");
-        s.append("    esac\n");
-        s.append("    [ -n \"$AP\" ] || die '存在残留规则但无法确定下游接口'\n");
-        s.append("    # Recover the private table and priorities from the live policy list, falling back to\n");
-        s.append("    # the reserved constants when the policy was already removed.\n");
-        s.append("    PRIO=$(ip -4 rule show 2>/dev/null | sed -n 's/^\\([0-9][0-9]*\\):.*iif '\"$AP\"'.*/\\1/p' | head -1)\n");
-        s.append("    [ -n \"${PRIO:-}\" ] || PRIO=17690\n");
-        s.append("    TERM=$(ip -4 rule show 2>/dev/null | grep -F \"iif $AP unreachable\" ")
-                .append("| sed -n 's/^\\([0-9][0-9]*\\):.*/\\1/p' | head -1)\n");
-        s.append("    [ -n \"${TERM:-}\" ] || TERM=17691\n");
-        s.append("    TBL=$(ip -4 rule show 2>/dev/null | sed -n 's/.*lookup \\([0-9][0-9]*\\).*/\\1/p' | head -1)\n");
-        s.append("    [ -n \"${TBL:-}\" ] || TBL=18399\n");
-        s.append("    SUBNET=$($V4 -t nat -S POSTROUTING 2>/dev/null | grep -F -- \"$TAG\" | grep -oE '\\-s [0-9./]+' | head -1 | cut -d' ' -f2)\n");
-        s.append("    VPN=$($V4 -t nat -S POSTROUTING 2>/dev/null | grep -F -- \"$TAG\" | grep -oE '\\-o [A-Za-z0-9_.-]+' | head -1 | cut -d' ' -f2)\n");
-        s.append("    DNS=0.0.0.0\n");
-        s.append("    echo \"RECOVER tag=$TAG ap=$AP prio=${PRIO:-0} tbl=${TBL:-0} subnet=${SUBNET:-} vpn=${VPN:-}\"\n");
-        s.append("    RECOVERED=1\n");
-        s.append("  else\n");
-        s.append("    echo NOTHING_TO_DO\n  echo ").append(OK).append("\n  exit 0\n");
-        s.append("  fi\n");
-        s.append("else\n");
-        s.append("  . \"$STATEFILE\"\n");
-        s.append("  RECOVERED=0\n");
-        s.append("fi\n");
-
-        s.append("[ \"$TBL\" = 18399 ] && [ \"$PRIO\" = 17690 ] && [ \"$TERM\" = 17691 ] || die '旧会话路由归属无法确认'\n");
-        s.append("echo STEP stop-hotspot\n");
-        s.append("live=$(tether_section) || die '无法核验当前热点'\n");
-        s.append("rows=$(printf '%s\\n' \"$live\" | grep -E ' - (LocalHotspotState|TetheredState) - ' || true)\n");
-        // Only a LocalOnlyHotspot on our own AP is ours to stop. A TetheredState hotspot belongs to
-        // the platform (the user's ordinary hotspot): removing our tagged rules is required so it
-        // stops being filtered and so the next enable is not blocked, but it must keep running.
-        s.append("OURS=0\n");
-        s.append("if [ -n \"$rows\" ]; then\n");
-        s.append("  if [ \"$rows\" = \"    $AP - LocalHotspotState - lastError = 0\" ]; then OURS=1; cmd wifi stop-lohs >/dev/null 2>&1 || die '关闭隔离热点失败'; fi\n");
-        s.append("  printf '%s\\n' \"$rows\" | grep -q ' - TetheredState - ' && { echo 'VPTNOTE ordinary hotspot is live; keeping it'; OURS=2; }\n");
-        s.append("  [ \"$OURS\" = 0 ] && die '存在其他热点，未切换或撤销'\n");
-        s.append("fi\n");
-        // When the platform already destroyed the AP, there is no hotspot left to stop; the rules
-        // still have to go, otherwise they orphan and block the next enable.
-        s.append("if [ -z \"$rows\" ]; then echo 'VPTNOTE ap already gone; removing rules only'; fi\n");
-        // Do not wait for an ordinary hotspot to disappear: it is not going to.
-        s.append("if [ \"$OURS\" != 2 ]; then wait_ap_gone || die '热点未关闭，暂不撤销规则'; fi\n");
-
-        s.append("echo STEP remove-hooks\n");
-        s.append("del_rule FORWARD -i \"$AP\" -m comment --comment \"$TAG\" -j \"$GATE\"\n");
-        s.append("del_rule FORWARD -o \"$AP\" -m comment --comment \"$TAG\" -j \"$GATE\"\n");
-        s.append("del_rule INPUT -i \"$AP\" -m comment --comment \"$TAG\" -j \"$INCH\"\n");
-
-        s.append("echo STEP remove-ipv6-guards\n");
-        s.append("del_v6 OUTPUT -o\n");
-        s.append("del_v6 INPUT -i\n");
-        s.append("del_v6 FORWARD -i\n");
-        s.append("del_v6 FORWARD -o\n");
-
-        s.append("echo STEP remove-policy-route\n");
-        s.append("if [ \"${PRIO:-0}\" != 0 ] && [ -n \"$AP\" ]; then\n");
-        s.append("  ip -4 rule del priority \"$PRIO\" iif \"$AP\" lookup \"${TBL:-18399}\" 2>/dev/null || true\n");
-        s.append("fi\n");
-        s.append("if [ \"${TERM:-0}\" != 0 ] && [ -n \"$AP\" ]; then\n");
-        s.append("  ip -4 rule del priority \"$TERM\" iif \"$AP\" unreachable 2>/dev/null || true\n");
-        s.append("fi\n");
-        s.append("if [ -n \"${TBL:-}\" ] && [ -n \"${VPN:-}\" ]; then\n");
-        s.append("  ip -4 route del table \"$TBL\" default dev \"$VPN\" proto static scope link 2>/dev/null || true\n");
-        s.append("fi\n");
-        s.append("if [ \"${SPLIT:-0}\" = 1 ]; then remove_split_routes || die '未确认撤销分流路由'; fi\n");
-
-        s.append("echo STEP remove-nat\n");
-        s.append("purge_tagged nat PREROUTING\n");
-        s.append("purge_tagged nat POSTROUTING\n");
-
-        s.append("echo STEP remove-chains\n");
-        // A chain cannot be deleted while it still holds rules, and only tagged rules belong to
-        // us. Empty each owned chain first, then drop it; anything unexpected keeps the chain.
-        s.append("for c in \"$ALLOW\" \"$INCH\" \"$GATE\"; do\n");
-        s.append("  del_tagged '' \"$c\"\n");
-        s.append("done\n");
-        s.append("drop_chain \"$ALLOW\"\n");
-        s.append("drop_chain \"$INCH\"\n");
-        s.append("drop_chain \"$GATE\"\n");
-
-        s.append("echo STEP restore-ipv6\n");
-        // Only undo the block we placed. Re-enabling IPv6 on an interface we did not disable would
-        // silently change the user's ordinary hotspot.
-        s.append("if [ \"${OURS:-0}\" = 1 ] && [ -e \"/proc/sys/net/ipv6/conf/$AP/disable_ipv6\" ]; then\n");
-        s.append("  echo 0 > \"/proc/sys/net/ipv6/conf/$AP/disable_ipv6\" 2>/dev/null || true\n");
-        s.append("fi\n");
-
-        s.append("echo STEP verify-clean\n");
-        s.append("verify_clean || die '撤销未完成，保留状态供重试'\n");
-        s.append("rm -f \"$STATEFILE\"\n");
-        s.append("echo ").append(OK).append('\n');
-        return s.toString();
-    }
+    static String retire(String ownerToken) { return StaleSessionCleanup.retire(hex12(ownerToken)); }
 
     /** Shared shell helpers. No external dependencies beyond toybox. */
     private static final String HELPERS =
@@ -450,47 +317,30 @@ public final class RootScript {
             // Field-based parsing on purpose: toybox sed silently fails to match GNU-style
             // alternation "\\(A\\|B\\)" (it returns success with no output), which previously made
             // this helper return an empty list and every hotspot wait time out.
-            + "tether_section() { raw=$(dumpsys tethering 2>/dev/null) || return 1; section=$(printf '%s\\n' \"$raw\" | sed -n '/^  Tether state:/,/^  Hardware offload:/p'); printf '%s\\n' \"$section\" | grep -Fxq '  Hardware offload:' || return 1; printf '%s\\n' \"$section\"; }\n"
+            + "tether_section() { raw=$(dumpsys -t 4 tethering 2>/dev/null) || return 1; printf '%s\\n' \"$raw\" | awk '/^  Tether state:$/ {s++; live=1} /^  Hardware offload:$/ && live {e++; live=0; print; next} live {print} END {if(s!=1 || e!=1) exit 1}'; }\n"
             + "hosts_up() { raw=$(tether_section) || return 1; printf '%s\\n' \"$raw\""
             + " | awk '$2 == \"-\" && ($3 == \"TetheredState\" || $3 == \"LocalHotspotState\")"
             + " && $4 == \"-\" && $5 == \"lastError\" { print $1 }'; }\n"
-            + "wait_ap_gone() { i=0; while [ $i -lt 45 ]; do"
-            + " h=$(hosts_up) || return 1; if [ -z \"$h\" ]; then return 0; fi; sleep 1; i=$((i+1)); done; return 1; }\n"
-            + "wait_ap_up() { i=0; while [ $i -lt 60 ]; do"
-            + " for c in $(hosts_up); do"
+            + "phase() { read -r t rest < /proc/uptime && printf 'TIMING %s %s\\n' \"$1\" \"$t\"; }\n"
+            + "wait_tick() { if [ \"$1\" -lt 8 ]; then sleep 0.25; else sleep 1; fi; }\n"
+            + "wait_ap_gone() { i=0; while [ $i -lt 51 ]; do"
+            + " h=$(hosts_up) || return 1; if [ -z \"$h\" ]; then return 0; fi; wait_tick \"$i\"; i=$((i+1)); done; return 1; }\n"
+            + "wait_ap_up() { i=0; while [ $i -lt 66 ]; do"
+            + " candidates=$(hosts_up) || return 1; for c in $candidates; do"
             + " if ip -o link show dev \"$c\" 2>/dev/null | grep -q '<[^>]*UP'"
             + " && ip -4 -o addr show dev \"$c\" 2>/dev/null | grep -q ' inet '; then echo \"$c\"; return 0; fi; done;"
-            + " sleep 1; i=$((i+1)); done; return 1; }\n"
-            + "remove_split_routes() { [ \"$TBL\" = 18399 ] || return 1; routes=$(ip -4 route show table all proto 99) || return 1; prefixes=$(printf '%s\\n' \"$routes\" | awk '/ table 18399( |$)/ {print $1}'); for prefix in $prefixes; do case \"$prefix\" in default|[0-9]*.[0-9]*.[0-9]*.[0-9]*) ;; *) return 1;; esac; ip -4 route del table 18399 \"$prefix\" proto 99 || return 1; done; }\n"
-            + "del_rule() { ch=$1; shift; while $V4 -C \"$ch\" \"$@\" 2>/dev/null; do $V4 -D \"$ch\" \"$@\" || return 1; done; }\n"
-            + "del_v6() { ch=$1; dir=$2; while $V6 -C \"$ch\" \"$dir\" \"$AP\" -m comment --comment \"$TAG\" -j DROP 2>/dev/null; do"
-            + " $V6 -D \"$ch\" \"$dir\" \"$AP\" -m comment --comment \"$TAG\" -j DROP || return 1; done; }\n"
-            // Delete one tagged rule from a table/chain by re-using the exact printed text with
-            // "-A " rewritten to "-D " and re-parsed through the shell, so quoting survives.
-            // A naive ${line#-A chain} split loses the quotes around the comment and the delete
-            // silently fails, which is how a failed arm used to leave rules behind.
-            + "del_tagged() { tb=$1; ch=$2; n=0;"
-            + " while [ $n -lt 520 ]; do n=$((n+1));"
-            + " if [ -n \"$tb\" ]; then ln=$($V4 -t \"$tb\" -S \"$ch\" 2>/dev/null | grep -F -- \"$TAG\" | head -1);"
-            + " else ln=$($V4 -S \"$ch\" 2>/dev/null | grep -F -- \"$TAG\" | head -1); fi;"
-            + " [ -n \"$ln\" ] || return 0;"
-            + " rest=$(printf '%s' \"$ln\" | sed \"s/^-A $ch //\" | tr -d '\\\"');"
-            + " printf '%s\\n' \"$rest\" | grep -Eq '^[-A-Za-z0-9 _.,:/]+$' || return 1;"
-            + " if [ -n \"$tb\" ]; then $V4 -t \"$tb\" -D \"$ch\" $rest || return 1;"
-            + " else $V4 -D \"$ch\" $rest || return 1; fi;"
-            + " done; return 1; }\n"
-            + "del_tagged_v6() { ch=$1; n=0;"
-            + " while [ $n -lt 520 ]; do n=$((n+1));"
-            + " ln=$($V6 -S \"$ch\" 2>/dev/null | grep -F -- \"$TAG\" | head -1);"
-            + " [ -n \"$ln\" ] || return 0;"
-            + " rest=$(printf '%s' \"$ln\" | sed \"s/^-A $ch //\");"
-            + " eval \"$V6 -D $ch $rest\" || return 1;"
-            + " done; return 1; }\n"
-            + "purge_tagged() { del_tagged \"$1\" \"$2\"; }\n"
-            + "drop_chain() { $V4 -S \"$1\" >/dev/null 2>&1 || return 0;"
-            + " n=$($V4 -S \"$1\" | grep -c '^-A ');"
-            + " if [ \"$n\" != 0 ]; then echo \"VPTNOTE chain non-empty, kept: $1\" >&2; return 1; fi;"
-            + " $V4 -X \"$1\"; }\n"
+            + " wait_tick \"$i\"; i=$((i+1)); done; return 1; }\n"
+            // One table and one COMMIT per stage. Use -N (not a colon declaration) so an
+            // unexpected existing chain fails instead of being emptied, even with --noflush.
+            + "fw_rule() { if [ \"$fw_mode\" = batch ]; then echo \"$*\"; else \"$fw_tool\" -w 2 -t \"$fw_table\" \"$@\"; fi; }\n"
+            + "fw_stage() {\n"
+            + "  fw_restore=$1; fw_tool=$2; fw_table=$3; fw_generate=$4\n"
+            + "  if ! command -v \"$fw_restore\" >/dev/null 2>&1; then fw_mode=single; \"$fw_generate\"; return $?; fi\n"
+            + "  fw_mode=batch\n"
+            + "  fw_payload=$(printf '*%s\\n' \"$fw_table\" && \"$fw_generate\" && printf '%s' COMMIT) || return 1\n"
+            // Do not replay a failed write: a nonzero exit doesn't prove nothing was changed.
+            + "  printf '%s\\n' \"$fw_payload\" | \"$fw_restore\" --noflush -w 2\n"
+            + "}\n"
             + "verify_armed() {\n"
             + "  [ \"$($V6 -S | grep -cF -- \"$TAG\")\" -ge 4 ] || return 1\n"
             + "  [ \"$(ip -4 rule show | grep -c \"^$PRIO:\")\" = 1 ] || return 1\n"
@@ -501,22 +351,7 @@ public final class RootScript {
             + "  return 0\n}\n"
             + "verify_open() { $V4 -S \"$GATE\" | grep -q -- \"-j $ALLOW\" || return 1;"
             + " $V4 -S FORWARD | head -2 | grep -q -- \"$GATE\" || return 1; return 0; }\n"
-            + "verify_clean() {\n"
-            + "  [ \"$($V6 -S | grep -cF -- \"$TAG\")\" = 0 ] || return 1\n"
-            + "  [ \"$($V4 -S | grep -cF -- \"$TAG\")\" = 0 ] || return 1\n"
-            + "  [ \"$($V4 -t nat -S | grep -cF -- \"$TAG\")\" = 0 ] || return 1\n"
-            + "  if [ \"${PRIO:-0}\" != 0 ]; then\n"
-            + "    [ \"$(ip -4 rule show | grep -c \"^$PRIO:\")\" = 0 ] || return 1\n"
-            + "  fi\n"
-            + "  if [ \"${TERM:-0}\" != 0 ]; then\n"
-            + "    [ \"$(ip -4 rule show | grep -c \"^$TERM:\")\" = 0 ] || return 1\n"
-            + "  fi\n"
-            + "  if [ -n \"${TBL:-}\" ]; then\n"
-            + "    [ \"$(ip -4 route show table \"$TBL\" 2>/dev/null | wc -l)\" = 0 ] || return 1\n"
-            + "  fi\n"
-            + "  for c in \"$GATE\" \"$ALLOW\" \"$INCH\"; do"
-            + " $V4 -S \"$c\" >/dev/null 2>&1 && return 1; done\n"
-            + "  return 0\n}\n";
+            ;
 
     /**
      * Launches a previously staged script detached from this app's process tree.
@@ -537,16 +372,7 @@ public final class RootScript {
     }
 
     static String submit(String scriptPath, String resultPath, String script, boolean tileCallback) {
-        String stage = staging(scriptPath, script);
-        if (resultPath == null || !resultPath.startsWith(STATE_DIR + "/")
-                || !resultPath.substring(STATE_DIR.length() + 1).matches("[A-Za-z0-9_-]+\\.out")) {
-            throw new IllegalArgumentException("Invalid result file name");
-        }
-        String prepare = "set -e\numask 022\nmkdir -p " + STATE_DIR + "\n"
-                + "[ ! -L " + STATE_DIR + " ] && [ -d " + STATE_DIR + " ] && [ \"$(stat -c '%u:%a' "
-                + STATE_DIR + ")\" = 0:755 ] || exit 1\n"
-                + "[ ! -L " + scriptPath + " ] && [ ! -L " + resultPath + " ] || exit 1\n"
-                + "umask 077\n" + stage;
+        String prepare = prepareSubmission(scriptPath, resultPath, script);
         if (!tileCallback) return prepare + detach(scriptPath, resultPath);
         // Signal only after the child exits, including its rollback. The receiver can re-read
         // state but cannot start or stop tethering. Never put broadcast output in the journal.
@@ -559,6 +385,33 @@ public final class RootScript {
                 + "echo LAUNCHED\n";
     }
 
+    private static String prepareSubmission(String scriptPath, String resultPath, String script) {
+        return prepareSubmission(scriptPath, resultPath, script, false);
+    }
+
+    private static String prepareSubmission(String scriptPath, String resultPath, String script, boolean tracked) {
+        String stage = staging(scriptPath, script);
+        if (resultPath == null || !resultPath.startsWith(STATE_DIR + "/")
+                || !resultPath.substring(STATE_DIR.length() + 1).matches("[A-Za-z0-9_-]+\\.out")) {
+            throw new IllegalArgumentException("Invalid result file name");
+        }
+        return "set -e\numask 022\nmkdir -p " + STATE_DIR + "\n"
+                + "[ ! -L " + STATE_DIR + " ] && [ -d " + STATE_DIR + " ] && [ \"$(stat -c '%u:%a' "
+                + STATE_DIR + ")\" = 0:755 ] || exit 1\n"
+                + "[ ! -L " + scriptPath + " ] && [ ! -L " + resultPath + " ] || exit 1\n"
+                + "umask 077\n" + (tracked ? submissionLock() : "") + stage;
+    }
+
+    /** Hold separately from the kernel lock so a new submit cannot truncate a live result. */
+    private static String submissionLock() {
+        return "submit_lock=" + STATE_DIR + "/.submitlock\n"
+                + "[ ! -L \"$submit_lock\" ] || exit 1\n"
+                + "if [ -e \"$submit_lock\" ]; then [ -f \"$submit_lock\" ] && "
+                + "[ \"$(stat -c '%u:%a' \"$submit_lock\")\" = 0:600 ] || exit 1; fi\n"
+                + "exec 8>>\"$submit_lock\"\n"
+                + "flock -xn 0 <&8 || { echo BUSY; exit 1; }\n";
+    }
+
     public static String detach(String scriptPath, String resultPath) {
         if (!scriptPath.startsWith(STATE_DIR + "/") || !resultPath.startsWith(STATE_DIR + "/")) {
             throw new IllegalArgumentException("Paths must live in the state directory");
@@ -567,6 +420,93 @@ public final class RootScript {
         return "rm -f " + resultPath + "\n"
                 + "setsid sh " + scriptPath + " > " + resultPath + " 2>&1 < /dev/null &\n"
                 + "echo LAUNCHED\n";
+    }
+
+    /**
+     * Return from the detached child only after its EXIT traps and root lock release.
+     * Keep completion out of .out so SessionReadback can still verify its final SNAPSHOT/VPTOK.
+     */
+    static String submitTracked(String scriptPath, String resultPath, String script, boolean tileCallback,
+                                String operationId) {
+        return submitTracked(scriptPath, resultPath, script, tileCallback, operationId, 0L);
+    }
+
+    static String submitTracked(String scriptPath, String resultPath, String script, boolean tileCallback,
+                                String operationId, long submitByMs) {
+        if (submitByMs < 0 || (!tileCallback && submitByMs != 0)) {
+            throw new IllegalArgumentException("Invalid tile submission deadline");
+        }
+        String marker = completionMarker(resultPath, operationId);
+        String tmp = marker + "." + operationId;
+        String launched = prepareSubmission(scriptPath, resultPath, script, true);
+        // Publish generic, fixed text only: never pass the contents of a device log to cmd.
+        String success = ARM_RESULT.equals(resultPath) ? "msg=\"代理共享已开启\""
+                : "if grep -Fxq \"VPTTILE ordinary\" \"$5\"; then msg=\"普通热点已开启\"; "
+                + "elif grep -Fxq \"VPTTILE off\" \"$5\"; then msg=\"热点已关闭\"; "
+                + "else msg=\"结果待核实，请查看磁贴或应用\"; fi";
+        String completionNotice = tileCallback
+                ? "\nif [ \"$recorded\" = 1 ]; then\n"
+                + "  if [ \"$code\" = 0 ] && grep -Fxq VPTOK \"$5\"; then " + success
+                + "; elif [ \"$code\" = 124 ] && grep -Fxq VPTEXPIRED \"$5\"; then msg=\"切换未提交，已超时\";"
+                + " elif grep -q \"^VPTFAIL \" \"$5\"; then msg=\"切换未完成，请查看磁贴或应用\";"
+                + " else msg=\"结果待核实，请查看磁贴或应用\"; fi\n"
+                + "  timeout 2 am broadcast --async --user 0 --receiver-foreground -p com.android.systemui "
+                + "-a com.proxyTether.action.SYSTEMUI_TILE_RESULT --es ticket \"pxt:$2\" --es result \"$msg\" >/dev/null 2>&1\n"
+                + "fi" : "";
+        String callback = tileCallback ? "\ntimeout 8 am broadcast --user 0 --receiver-foreground "
+                + "-n com.proxyTether/.session.TileCompletionReceiver "
+                + "-a com.proxyTether.action.TILE_TRANSACTION_FINISHED >/dev/null 2>&1" : "";
+        // elapsedRealtime and /proc/uptime are boot-relative and include suspend. Check in
+        // the detached process too: Java can freeze between checking and launching su.
+        // /proc/uptime is truncated to centiseconds; round the deadline down, never up.
+        String run = submitByMs == 0 ? "sh \"$1\" 8>&-; code=$?\n"
+                : "now=\n"
+                + "if read -r uptime idle < /proc/uptime; then\n"
+                + "  sec=${uptime%.*}; frac=${uptime#*.}\n"
+                + "  case \"$frac\" in [0-9]) frac=${frac}0;; esac\n"
+                + "  case \"$sec$frac\" in \"\"|*[!0-9]*) now=;; *) now=$((sec*100+${frac#0}));; esac\n"
+                + "fi\n"
+                + "if [ -n \"$now\" ] && [ \"$now\" -lt " + (submitByMs / 10L) + " ]; then sh \"$1\" 8>&-; code=$?;"
+                + " else echo VPTEXPIRED; code=124; fi\n";
+        return launched + "rm -f " + resultPath + " " + marker + "\n"
+                + "setsid sh -c '" + run
+                + "recorded=0\n"
+                + "if printf \"%s %s\\n\" \"$2\" \"$code\" > \"$3\" && mv -f \"$3\" \"$4\"; then recorded=1; fi\n"
+                + completionNotice + "\nexec 8>&-"
+                + callback + "\nexit \"$code\"' vpt " + scriptPath + " " + operationId + " " + tmp + " " + marker + " " + resultPath
+                + " > " + resultPath + " 2>&1 < /dev/null &\necho LAUNCHED\n";
+    }
+
+    /** A read-only, bounded waiter; one su call, not a fresh su process on every poll. */
+    static String awaitCompletion(String resultPath, String operationId) {
+        String marker = completionMarker(resultPath, operationId);
+        return "timeout 150 sh -c 'i=0; while :; do\n"
+                + "  if [ -f \"$1\" ] && read -r token code extra < \"$1\" "
+                + "&& [ \"$token\" = \"$2\" ] && [ -z \"$extra\" ]; then\n"
+                + "    case \"$code\" in \"\"|*[!0-9]*) exit 125;; esac\n"
+                + "    printf \"READY %s\\n\" \"$code\"; cat \"$3\"; exit $?\n"
+                + "  fi\n"
+                + "  if [ \"$i\" -lt 20 ]; then sleep 0.25; i=$((i+1)); else sleep 1; fi\n"
+                + "done' vpt " + marker + " " + operationId + " " + resultPath + "\n";
+    }
+
+    /** Single nonblocking receipt read for the tile, independent of the owner's waiter. */
+    static String readCompletion(String resultPath, String operationId) {
+        String marker = completionMarker(resultPath, operationId);
+        return "m=" + marker + "; [ -f \"$m\" ] && read -r token code extra < \"$m\" "
+                + "&& [ \"$token\" = " + operationId + " ] && [ -z \"$extra\" ] || exit 1\n"
+                + "case \"$code\" in \"\"|*[!0-9]*) exit 1;; esac\n"
+                + "printf 'READY %s\\n' \"$code\"; cat " + resultPath + " || exit 1\n"
+                + "[ \"$(cat \"$m\")\" = \"$token $code\" ]\n";
+    }
+
+    private static String completionMarker(String resultPath, String operationId) {
+        if (resultPath == null || !resultPath.startsWith(STATE_DIR + "/")
+                || !resultPath.substring(STATE_DIR.length() + 1).matches("[A-Za-z0-9_-]+\\.out")
+                || operationId == null || !operationId.matches("[a-f0-9]{32}")) {
+            throw new IllegalArgumentException("Invalid transaction receipt");
+        }
+        return resultPath + ".done";
     }
 
     /**

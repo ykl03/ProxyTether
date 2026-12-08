@@ -69,7 +69,7 @@ public final class SessionControlProvider extends ContentProvider {
                 // look permanently fresh once it holds OFF, so it would outrank a live session
                 // forever. Disk wins whenever it disagrees.
                 SessionKernelStatus.State evidence = kernelStatus();
-                boolean hasRecord = evidence == SessionKernelStatus.State.RESIDUE;
+                boolean hasRecord = evidence.canRequestRetire() && !evidence.armed();
                 boolean paused = evidence == SessionKernelStatus.State.PAUSED;
                 boolean armedOnDisk = paused || evidence == SessionKernelStatus.State.COMMITTED;
                 synchronized (LOCK) {
@@ -100,10 +100,11 @@ public final class SessionControlProvider extends ContentProvider {
                     }
                     boolean error = !busy && "ERROR".equals(state);
                     boolean unknown = evidence == SessionKernelStatus.State.UNKNOWN;
-                    result.putString("state", hasRecord || unknown ? "UNVERIFIED" : error ? "ERROR" : "OFF");
-                    result.putString("message", hasRecord ? "旧共享记录未核实，暂不切换热点"
-                            : error ? message : unknown || busy ? "后台状态暂未确认" : "共享已关闭");
-                    result.putBoolean("active", false);
+                    result.putString("state", error ? "ERROR" : hasRecord || unknown ? "UNVERIFIED" : "OFF");
+                    result.putString("message", error ? message : hasRecord ? "共享有待清理；可点开关重试关闭"
+                            : unknown || busy ? "后台状态暂未确认" : "共享已关闭");
+                    // Checked here means there is a record to turn off, not that it can forward.
+                    result.putBoolean("active", hasRecord);
                     // A "busy" that outlives the process that set it would leave the row stuck on
                     // "正在接管…" with the switch disabled. Once the heartbeat is stale, busy must
                     // be reported false so the user can act again.
@@ -175,7 +176,7 @@ public final class SessionControlProvider extends ContentProvider {
                     result.putString("message", "尚未核实共享状态，请检查 ProxyTether 的 root 授权后再试");
                     return result;
                 }
-                if (observed == SessionKernelStatus.State.RESIDUE) {
+                if ("on".equals(arg) && observed.canRequestRetire() && !alreadyArmed) {
                     result.putBoolean("accepted", false);
                     result.putString("message", "旧共享记录未核实，暂不切换热点");
                     return result;
@@ -185,7 +186,7 @@ public final class SessionControlProvider extends ContentProvider {
                     result.putString("message", "共享已在运行");
                     return result;
                 }
-                if ("off".equals(arg) && !alreadyArmed) {
+                if ("off".equals(arg) && !observed.canRequestRetire()) {
                     result.putBoolean("accepted", true);
                     result.putString("message", "共享未在运行");
                     return result;

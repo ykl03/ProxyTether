@@ -17,15 +17,22 @@ public final class ProxyTetherModule extends XposedModule {
     private static final String HOTSPOT_FRAGMENT = "com.vivo.settings.tether.VivoTetherSettings";
     private static final String STOCK_SWITCH = "enable_wifi_ap";
     private static final String SHARE_KEY = "com.proxyTether.share_proxy_preview";
-    private boolean settingsProcess;
+    private boolean settingsProcess, systemUiProcess;
+    private SystemUiTileBridge tileBridge;
     private boolean installed;
     private String lastSkip;
 
     @Override public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
         settingsProcess = !param.isSystemServer() && SETTINGS.equals(param.getProcessName());
+        systemUiProcess = !param.isSystemServer() && "com.android.systemui".equals(param.getProcessName());
     }
 
     @Override public synchronized void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
+        if (systemUiProcess && "com.android.systemui".equals(param.getPackageName()) && tileBridge == null) {
+            tileBridge = new SystemUiTileBridge(this);
+            tileBridge.install(param.getClassLoader());
+            return;
+        }
         if (installed || !settingsProcess || !SETTINGS.equals(param.getPackageName())) return;
         // No firmware check: any device whose Settings uses the same vivo hotspot fragment can try.
         // Failing to find the fragment or preference classes is reported below, so an unsupported

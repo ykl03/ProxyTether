@@ -67,7 +67,7 @@ final class OrdinaryHotspot {
                 + "PASS=$(printf '%s' \"$PASS_B64\" | base64 -d) || die '热点配置无效'\n"
                 + "cmd wifi start-softap \"$SSID\" \"$SEC\" \"$PASS\" >/dev/null 2>&1 || die '系统拒绝开启普通热点'\n"
                 + "i=0; while [ $i -lt 30 ]; do\n"
-                + "  if read_ap && is_ordinary && printf '%s\\n' \"$live\" | grep -Eq '^    Current upstream interface\\(s\\): \\[[^]]+\\]'; then echo VPTOK; exit 0; fi\n"
+                + "  if read_ap && is_ordinary && printf '%s\\n' \"$live\" | grep -Eq '^    Current upstream interface\\(s\\): \\[[^]]+\\]'; then echo VPTTILE ordinary; echo VPTOK; exit 0; fi\n"
                 + "  sleep 1; i=$((i+1))\n"
                 + "done\n"
                 + "if read_ap && is_ordinary; then die '普通热点已启动，但暂未核实可用上游'; fi\n"
@@ -76,11 +76,11 @@ final class OrdinaryHotspot {
 
     static String stop() {
         return preflight()
-                + "[ -n \"$rows\" ] || { echo VPTOK; exit 0; }\n"
+                + "[ -n \"$rows\" ] || { echo VPTTILE off; echo VPTOK; exit 0; }\n"
                 + "is_ordinary || die '当前不是可确认的普通 WLAN 热点，未关闭'\n"
                 + "cmd wifi stop-softap >/dev/null 2>&1 || die '系统拒绝关闭普通热点'\n"
                 + "i=0; while [ $i -lt 20 ]; do\n"
-                + "  if read_ap && [ -z \"$rows\" ]; then echo VPTOK; exit 0; fi\n"
+                + "  if read_ap && [ -z \"$rows\" ]; then echo VPTTILE off; echo VPTOK; exit 0; fi\n"
                 + "  sleep 1; i=$((i+1))\n"
                 + "done\n"
                 + "die '未确认普通热点已关闭'\n";

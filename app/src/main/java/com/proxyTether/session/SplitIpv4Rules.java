@@ -57,18 +57,27 @@ final class SplitIpv4Rules {
             + "  fi\n"
             + "done\n";
 
-    /** Both directions match explicit addresses and interfaces; even a wrong kernel route cannot leak. */
-    static final String FILTER = "split_filter() {\n"
-            + "  split_if=$1; shift\n"
-            + "  for split_p; do\n"
-            + "    $V4 -A \"$ALLOW\" -s \"$SUBNET\" -i \"$AP\" -d \"$split_p\" -o \"$split_if\" -m comment --comment \"$TAG\" -j ACCEPT || die '建立 IPv4 出向分流规则失败'\n"
-            + "    $V4 -A \"$ALLOW\" -d \"$SUBNET\" -o \"$AP\" -s \"$split_p\" -i \"$split_if\" -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment \"$TAG\" -j ACCEPT || die '建立 IPv4 回程分流规则失败'\n"
-            + "  done\n"
-            + "}\n"
-            + "split_filter \"$VPN\" $VPN_SCOPE\n"
-            + "if [ -n \"$DIRECT_SCOPE\" ]; then split_filter \"$UP\" $DIRECT_SCOPE; fi\n";
+    /** Arm only: batch add routes while the forwarding gate is closed. Resume still uses ROUTES. */
+    static final String ARM_ROUTES = "if [ \"$FIB_COUNT\" -gt 4 ] && printf '%s\\n' 'link show dev lo' | ip -4 -batch - >/dev/null 2>&1; then\n"
+            + "  { for p in $VPN_SCOPE; do echo \"route add table $TBL $p dev $VPN scope link proto " + PROTOCOL + "\"; done\n"
+            + "    for p in $DIRECT_SCOPE; do\n"
+            + "      if [ -n \"$UP_GW\" ]; then echo \"route add table $TBL $p via $UP_GW dev $UP onlink proto " + PROTOCOL + "\";\n"
+            + "      else echo \"route add table $TBL $p dev $UP scope link proto " + PROTOCOL + "\"; fi\n"
+            + "    done; } | ip -4 -batch - || die '无法批量建立分流路由'\n"
+            + "else\n" + ROUTES + "fi\n";
 
-    static final String DIRECT_NAT = "if [ -n \"$DIRECT_SCOPE\" ]; then\n"
-            + "  $V4 -t nat -I POSTROUTING 1 -s \"$SUBNET\" -o \"$UP\" -m comment --comment \"$TAG\" -j MASQUERADE || die '普通上游 NAT 安装失败'\n"
-            + "fi\n";
+    /** Both directions match explicit addresses and interfaces; even a wrong kernel route cannot leak. */
+    static final String FILTER = "  split_filter() {\n"
+            + "    split_if=$1; shift\n"
+            + "    for split_p; do\n"
+            + "      fw_rule -A \"$ALLOW\" -s \"$SUBNET\" -i \"$AP\" -d \"$split_p\" -o \"$split_if\" -m comment --comment \"$TAG\" -j ACCEPT || return 1\n"
+            + "      fw_rule -A \"$ALLOW\" -d \"$SUBNET\" -o \"$AP\" -s \"$split_p\" -i \"$split_if\" -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment \"$TAG\" -j ACCEPT || return 1\n"
+            + "    done\n"
+            + "  }\n"
+            + "  split_filter \"$VPN\" $VPN_SCOPE || die '建立 VPN 放行规则失败'\n"
+            + "  if [ -n \"$DIRECT_SCOPE\" ]; then split_filter \"$UP\" $DIRECT_SCOPE || die '建立直连放行规则失败'; fi\n";
+
+    static final String DIRECT_NAT = "  if [ -n \"$DIRECT_SCOPE\" ]; then\n"
+            + "    fw_rule -I POSTROUTING 1 -s \"$SUBNET\" -o \"$UP\" -m comment --comment \"$TAG\" -j MASQUERADE || die '普通上游 NAT 安装失败'\n"
+            + "  fi\n";
 }

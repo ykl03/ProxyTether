@@ -7,20 +7,30 @@ import android.content.ServiceConnection;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 
 /** Keeps the existing transaction owner reachable after SystemUI detaches the tile view. */
 final class TileRequests {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static Connection current;
+    private static final TileFeedback.Attempts attempts = new TileFeedback.Attempts();
+    static long attempt() { return attempts.current(); }
+    private static volatile String operationId;
+    static String operationId() { return operationId; }
+    private static volatile long submitBy;
+    static long submitBy() { return submitBy; }
 
     private TileRequests() { }
 
     /** Main-thread entry. The user is clicking a bound QS tile, not launching a background FGS. */
-    static void click(Context context) {
-        if (SharingService.tilePhase() == SharingService.TILE_WORKING) return;
+    static void click(Context context, long observedAttempt, Runnable accepted) {
+        if (!attempts.accept(observedAttempt, SharingService.tilePhase() == SharingService.TILE_WORKING)) return;
+        submitBy = SystemClock.elapsedRealtime() + 8_000L;
+        operationId = java.util.UUID.randomUUID().toString().replace("-", "");
+        accepted.run(); // Publish to SystemUI before binder I/O, even on an immediate bind failure.
         Context app = context.getApplicationContext();
-        SharingService.updateTile(app, SharingService.TILE_WORKING, "正在切换热点…");
+        SharingService.updateTile(app, SharingService.TILE_WORKING, TileFeedback.SWITCHING);
         if (current != null && current.binder != null) {
             current.submit();
             return;
@@ -54,7 +64,7 @@ final class TileRequests {
         Connection(Context app) { this.app = app; }
 
         @Override public void onServiceConnected(ComponentName name, IBinder service) {
-            if (current != this) return;
+            if (current != this || binder != null) return;
             MAIN.removeCallbacks(timeout);
             if (!(service instanceof SharingService.TileBinder)) {
                 fail("热点事务服务返回了未知接口");
@@ -75,8 +85,11 @@ final class TileRequests {
 
         void fail(String text) {
             if (current != this) return;
+            // Releasing the binding after a settled close also disconnects it. Only a failure
+            // while the transaction is still running may replace the verified tile with an error.
+            boolean running = SharingService.tilePhase() == SharingService.TILE_WORKING;
             close();
-            SharingService.updateTile(app, SharingService.TILE_FAILED, text);
+            if (running) SharingService.updateTile(app, SharingService.TILE_FAILED, text);
         }
 
         void close() {
@@ -84,7 +97,10 @@ final class TileRequests {
             current = null;
             MAIN.removeCallbacks(timeout);
             binder = null;
-            if (registered) app.unbindService(this);
+            if (registered) {
+                try { app.unbindService(this); }
+                catch (RuntimeException error) { Log.w("ProxyTetherTile", "Could not release binding", error); }
+            }
         }
     }
 }
