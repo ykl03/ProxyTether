@@ -22,6 +22,8 @@ import java.util.List;
  */
 public final class RootScript {
     public static final String STATE_DIR = "/data/local/tmp/proxytether";
+    /** Silent completion channel consumed by the optional SystemUI bridge. */
+    static final String SYSTEMUI_RESULT = "com.proxyTether.action.SYSTEMUI_TILE_RESULT";
     public static final String STATE_FILE = STATE_DIR + "/session.env";
     public static final String SECRET_FILE = STATE_DIR + "/hotspot.b64";
     public static final String ARM_SCRIPT = STATE_DIR + "/arm.sh";
@@ -428,11 +430,16 @@ public final class RootScript {
      */
     static String submitTracked(String scriptPath, String resultPath, String script, boolean tileCallback,
                                 String operationId) {
-        return submitTracked(scriptPath, resultPath, script, tileCallback, operationId, 0L);
+        return submitTracked(scriptPath, resultPath, script, tileCallback, operationId, 0L, tileCallback);
     }
 
     static String submitTracked(String scriptPath, String resultPath, String script, boolean tileCallback,
                                 String operationId, long submitByMs) {
+        return submitTracked(scriptPath, resultPath, script, tileCallback, operationId, submitByMs, tileCallback);
+    }
+
+    static String submitTracked(String scriptPath, String resultPath, String script, boolean tileCallback,
+                                String operationId, long submitByMs, boolean bridgeSettings) {
         if (submitByMs < 0 || (!tileCallback && submitByMs != 0)) {
             throw new IllegalArgumentException("Invalid tile submission deadline");
         }
@@ -444,14 +451,19 @@ public final class RootScript {
                 : "if grep -Fxq \"VPTTILE ordinary\" \"$5\"; then msg=\"普通热点已开启\"; "
                 + "elif grep -Fxq \"VPTTILE off\" \"$5\"; then msg=\"热点已关闭\"; "
                 + "else msg=\"结果待核实，请查看磁贴或应用\"; fi";
-        String completionNotice = tileCallback
+        boolean shareOperation = ARM_RESULT.equals(resultPath) || RETIRE_RESULT.equals(resultPath);
+        String target = ARM_RESULT.equals(resultPath) ? "open" : "close";
+        String beginNotice = bridgeSettings && shareOperation
+                ? "am broadcast --async --user 0 --receiver-foreground -p com.android.systemui "
+                + "-a " + SYSTEMUI_START + " --es ticket \"pxt:$2\" --es target " + target + " >/dev/null 2>&1\n" : "";
+        String completionNotice = bridgeSettings && shareOperation
                 ? "\nif [ \"$recorded\" = 1 ]; then\n"
                 + "  if [ \"$code\" = 0 ] && grep -Fxq VPTOK \"$5\"; then " + success
                 + "; elif [ \"$code\" = 124 ] && grep -Fxq VPTEXPIRED \"$5\"; then msg=\"切换未提交，已超时\";"
                 + " elif grep -q \"^VPTFAIL \" \"$5\"; then msg=\"切换未完成，请查看磁贴或应用\";"
                 + " else msg=\"结果待核实，请查看磁贴或应用\"; fi\n"
                 + "  timeout 2 am broadcast --async --user 0 --receiver-foreground -p com.android.systemui "
-                + "-a com.proxyTether.action.SYSTEMUI_TILE_RESULT --es ticket \"pxt:$2\" --es result \"$msg\" >/dev/null 2>&1\n"
+                + "-a " + SYSTEMUI_RESULT + " --es ticket \"pxt:$2\" --es result \"$msg\" >/dev/null 2>&1\n"
                 + "fi" : "";
         String callback = tileCallback ? "\ntimeout 8 am broadcast --user 0 --receiver-foreground "
                 + "-n com.proxyTether/.session.TileCompletionReceiver "
@@ -468,13 +480,24 @@ public final class RootScript {
                 + "fi\n"
                 + "if [ -n \"$now\" ] && [ \"$now\" -lt " + (submitByMs / 10L) + " ]; then sh \"$1\" 8>&-; code=$?;"
                 + " else echo VPTEXPIRED; code=124; fi\n";
-        return launched + "rm -f " + resultPath + " " + marker + "\n"
+        return launched + "rm -f " + resultPath + " " + marker + "\n" + beginNotice
                 + "setsid sh -c '" + run
                 + "recorded=0\n"
                 + "if printf \"%s %s\\n\" \"$2\" \"$code\" > \"$3\" && mv -f \"$3\" \"$4\"; then recorded=1; fi\n"
                 + completionNotice + "\nexec 8>&-"
                 + callback + "\nexit \"$code\"' vpt " + scriptPath + " " + operationId + " " + tmp + " " + marker + " " + resultPath
                 + " > " + resultPath + " 2>&1 < /dev/null &\necho LAUNCHED\n";
+    }
+
+    static final String SYSTEMUI_START = "com.proxyTether.action.SYSTEMUI_TILE_START";
+
+    /** Silent completion for a stop that did not go through {@link #submitTracked}. */
+    static String silentResult(String operationId, String message) {
+        if (operationId == null || !operationId.matches("[a-f0-9]{32}") || message == null) return "";
+        String text = message.replace("'", "").replace("\n", " ");
+        return "timeout 2 am broadcast --async --user 0 --receiver-foreground -p com.android.systemui "
+                + "-a " + SYSTEMUI_RESULT + " --es ticket 'pxt:" + operationId + "'"
+                + " --es result '" + text + "' >/dev/null 2>&1 || true\n";
     }
 
     /** A read-only, bounded waiter; one su call, not a fresh su process on every poll. */

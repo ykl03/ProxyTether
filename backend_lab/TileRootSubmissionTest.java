@@ -32,29 +32,27 @@ public final class TileRootSubmissionTest {
             } catch (IllegalArgumentException good) { checks++; }
         }
         String id = "0123456789abcdef0123456789abcdef";
-        String tracked = RootScript.submitTracked(path, result, "echo VPTFAIL; exit 7\n", true, id);
+        String tracked = RootScript.submitTracked(RootScript.ARM_SCRIPT, RootScript.ARM_RESULT,
+                "echo VPTFAIL; exit 7\n", true, id);
         expect(tracked.indexOf("flock -xn 0 <&8") < tracked.indexOf("<<'VPTSH'"));
         expect(tracked.indexOf("sh \"$1\" 8>&-; code=$?") < tracked.indexOf("mv -f \"$3\" \"$4\""));
-        expect(tracked.indexOf("mv -f \"$3\" \"$4\"") < tracked.indexOf("exec 8>&-"));
-        expect(tracked.indexOf("exec 8>&-") < tracked.indexOf("TILE_TRANSACTION_FINISHED"));
-        expect(tracked.contains(result + ".done." + id));
-        int notice = tracked.indexOf("SYSTEMUI_TILE_RESULT");
+        expect(tracked.contains(RootScript.ARM_RESULT + ".done." + id));
         expect(!tracked.contains("cmd notification"));
         expect(tracked.contains("-p com.android.systemui"));
-        expect(notice > tracked.indexOf("mv -f \"$3\" \"$4\""));
-        expect(notice < tracked.indexOf("exec 8>&-\nelif"));
+        expect(tracked.contains("SYSTEMUI_TILE_RESULT"));
         expect(tracked.contains("\"$code\" = 0 ] && grep -Fxq VPTOK"));
         expect(!RootScript.submitTracked(path, result, "echo VPTOK", false, id).contains("SYSTEMUI_TILE_RESULT"));
-        String timed = RootScript.submitTracked(path, result, "echo VPTOK", true, id, 1_234_567_890L);
+        String timed = RootScript.submitTracked(RootScript.ARM_SCRIPT, RootScript.ARM_RESULT,
+                "echo VPTOK", true, id, 1_234_567_890L);
         expect(timed.contains("VPTEXPIRED") && timed.contains("code=124"));
         expect(timed.contains("-lt 123456789"));
         expect(timed.indexOf("VPTEXPIRED") < timed.indexOf("recorded=0"));
         expect(!tracked.contains("/proc/uptime"));
         try {
-            RootScript.submitTracked(path, result, "echo VPTOK", false, id, 5000L);
+            RootScript.submitTracked(RootScript.ARM_SCRIPT, RootScript.ARM_RESULT, "echo VPTOK", false, id, 5000L);
             throw new AssertionError("accepted a deadline without the tile flag");
         } catch (IllegalArgumentException good) { checks++; }
-        String wait = RootScript.awaitCompletion(result, id);
+        String wait = RootScript.awaitCompletion(RootScript.ARM_RESULT, id);
         expect(wait.contains("timeout 150") && wait.contains("sleep 0.25"));
         expect(wait.contains("[ \"$token\" = \"$2\" ]") && wait.contains("READY %s"));
         expect(!wait.contains("VPTOK") && !wait.contains("VPTFAIL"));

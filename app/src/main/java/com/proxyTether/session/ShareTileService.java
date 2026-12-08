@@ -1,6 +1,9 @@
 package com.proxyTether.session;
 
 import android.database.ContentObserver;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.Handler;
@@ -41,7 +44,7 @@ public final class ShareTileService extends TileService {
         @Override public void onChange(boolean self) { refresh(); }
     };
     // Main-thread fields. Coalesce observer and timer events, and never queue sleeping work.
-    private boolean listening, destroyed, observing, probing, refreshAgain;
+    private boolean listening, destroyed, observing, probing, refreshAgain, goneRepair;
     private final TileFeedback.ReadOrder reads = new TileFeedback.ReadOrder();
     private static final TileFeedback.FailureNotice failure = new TileFeedback.FailureNotice();
     private TileFeedback previous;
@@ -57,6 +60,12 @@ public final class ShareTileService extends TileService {
         bound = new WeakReference<>(this);
         reads.next();
         previous = null;
+        // SystemUI keeps the previous custom-tile state while its asynchronous root read is in
+        // flight. Clear that stale active label before probing so a settings-driven AP close
+        // cannot flash "ordinary hotspot on" when the notification shade first opens.
+        paint(TileFeedback.UNKNOWN);
+        goneRepair = false;
+        pausedSince = 0;
         Log.i(TAG, "Listening started");
         if (!observing) {
             try {
@@ -172,7 +181,38 @@ public final class ShareTileService extends TileService {
     private void publishRead(long order, long attempt, TileFeedback state) {
         if (destroyed || (!listening && !hasPendingDisplay())
                 || !reads.current(order) || attempt != TileRequests.attempt()) return;
+        // The hotspot may have been closed outside ProxyTether (settings switch or the system
+        // itself). Ask the owner to retire its own record once per listening session so the
+        // tile can settle; the retire script still refuses anything it cannot prove is ours.
+        if (listening && !goneRepair && SharingService.tilePhase() == SharingService.TILE_IDLE) {
+            boolean stale = state == TileFeedback.RESIDUE;
+            if (state == TileFeedback.PAUSED) {
+                if (pausedSince == 0) pausedSince = SystemClock.elapsedRealtime();
+                // The VPN grace (5 s) has long expired in wall-clock terms, and no tunnel is
+                // visible. Supervision cannot run while this process is frozen, so settle here.
+                stale = !hasVpn() && SystemClock.elapsedRealtime() - pausedSince >= 5_000L;
+            } else {
+                pausedSince = 0;
+            }
+            if (stale) {
+                goneRepair = true;
+                TileRequests.click(this, TileRequests.attempt(), () -> {});
+                return;
+            }
+        }
         if (!showTransaction()) paint(state);
+    }
+
+    private long pausedSince;
+
+    private boolean hasVpn() {
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        if (cm == null) return true; // Never conclude "gone" from a failed read.
+        for (Network network : cm.getAllNetworks()) {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true;
+        }
+        return false;
     }
 
     private SharingService.TileReceipt publishedReceipt;
@@ -276,9 +316,9 @@ public final class ShareTileService extends TileService {
             tile.setSubtitle(view.detail);
             tile.setContentDescription(view.label + "，" + view.detail);
             if (Build.VERSION.SDK_INT >= 30) {
-                // Keep the ticket on settled states too: the SystemUI bridge uses it to
-                // finish the 1.5 s hold even while this process is frozen.
-                String id = TileRequests.operationId();
+                // Only an in-flight label carries a ticket. Leaving the prior ticket on UNKNOWN
+                // lets its old completion overlay a fresh read when the shade is reopened.
+                String id = view.kind == TileFeedback.Kind.WORKING ? TileRequests.operationId() : null;
                 tile.setStateDescription(id == null ? view.detail : "pxt:" + id);
             }
             tile.updateTile();

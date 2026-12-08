@@ -18,6 +18,16 @@ final class TileRequests {
     static long attempt() { return attempts.current(); }
     private static volatile String operationId;
     static String operationId() { return operationId; }
+
+    /** A supervision-driven stop has no transaction receipt of its own; announce it anyway. */
+    static void announceClosed() {
+        String id = operationId;
+        if (id == null || !id.matches("[a-f0-9]{32}")) return;
+        String command = RootScript.silentResult(id, "热点已关闭");
+        if (command.isEmpty()) return;
+        try { SafeRoot.exec(command, 3_000L); }
+        catch (RuntimeException error) { Log.w("ProxyTetherTile", "Could not announce supervision stop", error); }
+    }
     private static volatile long submitBy;
     static long submitBy() { return submitBy; }
 

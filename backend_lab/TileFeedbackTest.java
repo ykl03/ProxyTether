@@ -19,6 +19,8 @@ public final class TileFeedbackTest {
                 "both verified hotspot modes active");
         expect(!TileFeedback.PROXY.label.equals(TileFeedback.ORDINARY.label), "modes differ without subtitle");
         expect(TileFeedback.PAUSED.label.contains("暂停"), "pause visible without subtitle");
+        expect(TileFeedback.UNKNOWN.kind == TileFeedback.Kind.OFF && TileFeedback.UNKNOWN.label.equals("热点待核实"),
+                "never carry a stale active label while a fresh probe is pending");
         expect(TileFeedback.OFF.label.contains("已关闭") && TileFeedback.UNKNOWN.label.contains("待核实"), "off vs unknown");
 
         TileFeedback.OffLabel label = new TileFeedback.OffLabel();

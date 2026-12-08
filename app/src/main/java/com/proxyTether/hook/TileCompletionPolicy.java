@@ -10,6 +10,7 @@ final class TileCompletionPolicy {
     }
     static boolean pending(String label) {
         return "正在切换热点…".equals(label) || "正在开启共享…".equals(label)
+                || "代理共享暂停".equals(label)
                 || "正在关闭并清理…".equals(label) || "正在开启普通热点…".equals(label)
                 || "正在关闭普通热点…".equals(label);
     }
@@ -22,6 +23,12 @@ final class TileCompletionPolicy {
         }
         return id;
     }
+    /** Labels the owner publishes on its own, without waiting for a receipt. */
+    static boolean settled(String label) {
+        return "个人热点".equals(label) || "热点已关闭".equals(label)
+                || "普通热点已开".equals(label) || "代理共享已开".equals(label);
+    }
+
     static Result match(String label, String text, long delta) {
         if (!pending(label) || delta < 0 || delta > 120_000L) return null;
         boolean directionUnknown = "正在切换热点…".equals(label);

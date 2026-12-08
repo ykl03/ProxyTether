@@ -297,8 +297,9 @@ public final class SharingService extends Service {
         if (tileCommand) requireFreshClick(deadline);
         long start = SystemClock.elapsedRealtime();
         if (tileCommand) tileReceipt = new TileReceipt(resultPath, operationId);
+        boolean systemUiBridge = RootScript.ARM_RESULT.equals(resultPath) || RootScript.RETIRE_RESULT.equals(resultPath);
         SafeRoot.Result launch = SafeRoot.exec(RootScript.submitTracked(scriptPath, resultPath, script,
-                tileCommand, operationId, deadline));
+                tileCommand, operationId, deadline, systemUiBridge));
         if ("BUSY".equals(launch.out.trim())) throw new IllegalStateException("上一笔切换仍在执行，请稍后再试");
         if (launch.code != 0 || !"LAUNCHED".equals(launch.out.trim())) {
             throw new IllegalStateException("无法确认事务已启动");
@@ -486,6 +487,7 @@ public final class SharingService extends Service {
         active = false;
         changing = true;
         dirty = true;
+        boolean retired = false;
         try {
             // Supervision can only retire the plan this worker armed. A replacement journal
             // belongs to another owner, even when it has the same interface and priorities.
@@ -493,11 +495,25 @@ public final class SharingService extends Service {
             retireVerified(ownedPlan);
             dirty = false;
             ownedPlan = null;
+            retired = true;
         } catch (RuntimeException error) {
             text = "共享异常；未能确认安全撤销：" + error.getMessage();
         }
         changing = false;
-        publish("ERROR", text, false, false);
+        if (retired) {
+            // The hotspot is gone at this point. Say so instead of leaving 「代理共享暂停」
+            // on the tile, and tell SystemUI directly so a detached or frozen tile still settles.
+            tileSettled = TileFeedback.OFF;
+            publish("OFF", "热点已关闭（代理网络断开）", false, false);
+            // Supervision owns no toggleFromTile finally block, so end the tile phase here;
+            // otherwise showTransaction keeps repainting the working state forever.
+            tileResult = TileFeedback.OFF;
+            updateTile(TILE_IDLE, "");
+            TileRequests.announceClosed();
+        } else {
+            publish("ERROR", text, false, false);
+            updateTile(TILE_FAILED, text);
+        }
         if (!tileCommand) TileRequests.release(tileBinder);
     }
 

@@ -104,14 +104,22 @@ final class SystemUiTileBridge {
     }
 
     private static final String ACTION = "com.proxyTether.action.SYSTEMUI_TILE_RESULT";
+    private static final String START_ACTION = "com.proxyTether.action.SYSTEMUI_TILE_START";
     private volatile boolean receiverRegistered;
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            if (intent == null || !ACTION.equals(intent.getAction())) return;
+            if (intent == null) return;
             try {
                 String id = TileCompletionPolicy.operation(intent.getStringExtra("ticket"), "pxt:");
+                if (id == null) return;
+                if (START_ACTION.equals(intent.getAction())) {
+                    String target = intent.getStringExtra("target");
+                    if ("open".equals(target) || "close".equals(target)) begin(id, target);
+                    return;
+                }
+                if (!ACTION.equals(intent.getAction())) return;
                 String text = intent.getStringExtra("result");
-                if (id != null && text != null) publish(id, text, System.currentTimeMillis());
+                if (text != null) publish(id, text, System.currentTimeMillis());
             } catch (RuntimeException | LinkageError ignored) { }
         }
     };
@@ -120,13 +128,32 @@ final class SystemUiTileBridge {
         if (receiverRegistered || context == null) return;
         try {
             // Privileged sender permission plus a matching, random in-flight tile ticket.
-            context.registerReceiver(receiver, new IntentFilter(ACTION),
+            IntentFilter filter = new IntentFilter(ACTION);
+            filter.addAction(START_ACTION);
+            context.registerReceiver(receiver, filter,
                     "android.permission.STATUS_BAR_SERVICE", main, Context.RECEIVER_EXPORTED);
             receiverRegistered = true;
             Log.i(TAG, "Silent completion receiver registered");
         } catch (RuntimeException | LinkageError error) {
             Log.w(TAG, "Silent receiver unavailable", error);
         }
+    }
+
+    private void begin(String id, String target) {
+        ArrayList<Entry> changed = new ArrayList<>();
+        String pending = "open".equals(target) ? "正在开启共享…" : "正在关闭并清理…";
+        synchronized (tiles) {
+            for (Map.Entry<Object, Observation> e : tiles.entrySet()) {
+                Object tile = e.getKey(); Observation o = e.getValue();
+                if (tile == null) continue;
+                o.id = id; o.pending = pending; o.started = System.currentTimeMillis();
+                o.observedAt = SystemClock.elapsedRealtime(); o.showUntil = 0L;
+                o.result = null; o.icon = null; o.iconState = null; o.supplier = null;
+                changed.add(new Entry(tile, o));
+            }
+        }
+        for (Entry e : changed) refresh(e.tile, e.o.render);
+        if (!changed.isEmpty()) Log.i(TAG, "Observed root begin ticket=" + id);
     }
 
     private void publish(String id, String text, long when) {
@@ -174,7 +201,7 @@ final class SystemUiTileBridge {
             if (id == null) { tiles.remove(instance); return; }
             Observation o = tiles.get(instance);
             if (o == null || !id.equals(o.id)) {
-                if (!waiting) { tiles.remove(instance); return; }
+                if (!waiting && !TileCompletionPolicy.settled(pending)) { tiles.remove(instance); return; }
                 o = new Observation(r, pending, id, System.currentTimeMillis());
                 tiles.put(instance, o);
                 scheduleWaitHint(instance, o);
@@ -196,6 +223,12 @@ final class SystemUiTileBridge {
             if (o.icon == null) o.icon = r.completionIcon(instance, targetState, o);
             if (o.icon == null) return; // Never substitute an unscaled drawable on Vivo.
             String label = result.off && SystemClock.uptimeMillis() >= o.showUntil ? "个人热点" : result.label;
+            if (!waiting && !label.contentEquals(pending) && TileCompletionPolicy.settled(pending)) {
+                // The owner has published its own settled label (for example after the hotspot
+                // was switched off in Settings). Stop overriding it with an older receipt.
+                tiles.remove(instance);
+                return;
+            }
             r.icon.set(output, o.icon);
             if (r.supplier != null) {
                 r.supplier.set(output, r.vivo ? o.iconSupplier(r.drawableIcon) : null);
@@ -228,9 +261,9 @@ final class SystemUiTileBridge {
 
     private static final class Observation {
         final Render render;
-        final long started;
-        final long observedAt = SystemClock.elapsedRealtime();
-        final String id;
+        long started;
+        long observedAt = SystemClock.elapsedRealtime();
+        String id;
         String pending;
         long showUntil;
         Object icon;
