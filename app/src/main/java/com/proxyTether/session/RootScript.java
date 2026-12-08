@@ -317,9 +317,9 @@ public final class RootScript {
             // Field-based parsing on purpose: toybox sed silently fails to match GNU-style
             // alternation "\\(A\\|B\\)" (it returns success with no output), which previously made
             // this helper return an empty list and every hotspot wait time out.
-            + "tether_section() { raw=$(dumpsys -t 4 tethering 2>/dev/null) || return 1; printf '%s\\n' \"$raw\" | awk '/^  Tether state:$/ {s++; live=1} /^  Hardware offload:$/ && live {e++; live=0; print; next} live {print} END {if(s!=1 || e!=1) exit 1}'; }\n"
-            + "hosts_up() { raw=$(tether_section) || return 1; printf '%s\\n' \"$raw\""
-            + " | awk '$2 == \"-\" && ($3 == \"TetheredState\" || $3 == \"LocalHotspotState\")"
+            // Stream the dump: a whole tethering dump as one printf argument exceeds ARG_MAX.
+            + "tether_section() { dumpsys -t 4 tethering 2>/dev/null | awk '/^  Tether state:$/ {s++; live=1} /^  Hardware offload:$/ && live {e++; live=0; print; next} live {print} END {if(s!=1 || e!=1) exit 1}'; }\n"
+            + "hosts_up() { tether_section | awk '$2 == \"-\" && ($3 == \"TetheredState\" || $3 == \"LocalHotspotState\")"
             + " && $4 == \"-\" && $5 == \"lastError\" { print $1 }'; }\n"
             + "phase() { read -r t rest < /proc/uptime && printf 'TIMING %s %s\\n' \"$1\" \"$t\"; }\n"
             + "wait_tick() { if [ \"$1\" -lt 8 ]; then sleep 0.25; else sleep 1; fi; }\n"
